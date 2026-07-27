@@ -1,0 +1,2075 @@
+import React, { useState, useEffect, useRef, useCallback } from "react";
+import { safeGet, safeSet, safeSetRetry, safeDelete, safeList } from "./lib/storage.js";
+
+/* ============================================================
+   JLA LIVE CLASSROOM
+   Teacher builds a lesson live; pupils watch it unfold in real
+   time — slides, whiteboard, worksheets — plus hand-raise and
+   floating reactions. Video/audio handled externally (Zoom/Meet)
+   via an optional link the teacher can attach to the class.
+   ============================================================ */
+
+const COLORS = {
+  ink: "#0F1F4A",        // JLA navy — primary chrome
+  inkDeep: "#071026",
+  gold: "#C9A227",       // JLA gold — signature accent
+  goldLight: "#D9BE6C",
+  sky: "#4B6491",        // muted slate-blue accent (was bright cyan)
+  coral: "#9B5A46",      // muted terracotta warmth (was bright coral)
+  grass: "#5B7F63",      // muted sage for positive/live states
+  paper: "#F6F1E3",      // board / paper background
+  cream: "#FFFCF6",
+  line: "#E4DEC9",       // hairline borders on paper surfaces
+};
+
+const AVATARS = ["🦁", "🐯", "🐨", "🦊", "🐼", "🐰", "🐸", "🦄", "🐵", "🐶", "🐱", "🦉"];
+const REACTIONS = ["👍", "❤️", "🙌", "😂", "🌟"];
+const SUBJECTS = [
+  { id: "maths", label: "Maths", emoji: "🔢", color: COLORS.sky },
+  { id: "english", label: "English", emoji: "📚", color: COLORS.coral },
+  { id: "science", label: "Science", emoji: "🔬", color: COLORS.grass },
+];
+
+const genCode = () => String(Math.floor(1000 + Math.random() * 9000));
+const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+
+function resizeImageFile(file, maxWidth = 1000, quality = 0.75) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const img = new Image();
+      img.onload = () => {
+        const scale = Math.min(1, maxWidth / img.width);
+        const canvas = document.createElement("canvas");
+        canvas.width = img.width * scale;
+        canvas.height = img.height * scale;
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL("image/jpeg", quality));
+      };
+      img.onerror = reject;
+      img.src = e.target.result;
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+function resizeDataUrl(dataUrl, maxWidth = 900, quality = 0.72) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, maxWidth / img.width);
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, img.width * scale);
+      canvas.height = Math.max(1, img.height * scale);
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      resolve(canvas.toDataURL("image/jpeg", quality));
+    };
+    img.onerror = reject;
+    img.src = dataUrl;
+  });
+}
+
+function bytesToDataUrl(bytes, mime) {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return `data:${mime};base64,${btoa(binary)}`;
+}
+
+function mimeFromExt(name) {
+  const ext = (name.split(".").pop() || "").toLowerCase();
+  if (ext === "png") return "image/png";
+  if (ext === "jpg" || ext === "jpeg") return "image/jpeg";
+  if (ext === "gif") return "image/gif";
+  if (ext === "bmp") return "image/bmp";
+  return "image/png";
+}
+
+/* ---- minimal dependency-free ZIP reader (for reading .pptx files) ---- */
+async function inflateRaw(bytes) {
+  const ds = new DecompressionStream("deflate-raw");
+  const stream = new Blob([bytes]).stream().pipeThrough(ds);
+  const buf = await new Response(stream).arrayBuffer();
+  return new Uint8Array(buf);
+}
+
+async function unzip(arrayBuffer) {
+  const view = new DataView(arrayBuffer);
+  const bytes = new Uint8Array(arrayBuffer);
+  const len = bytes.length;
+
+  let eocdOffset = -1;
+  for (let i = len - 22; i >= Math.max(0, len - 22 - 65536); i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) throw new Error("Not a valid .pptx file (zip signature not found)");
+
+  const totalEntries = view.getUint16(eocdOffset + 10, true);
+  const cdOffset = view.getUint32(eocdOffset + 16, true);
+
+  const files = new Map();
+  let ptr = cdOffset;
+  for (let i = 0; i < totalEntries; i++) {
+    const sig = view.getUint32(ptr, true);
+    if (sig !== 0x02014b50) throw new Error("Corrupt .pptx file");
+    const compMethod = view.getUint16(ptr + 10, true);
+    const compSize = view.getUint32(ptr + 20, true);
+    const nameLen = view.getUint16(ptr + 28, true);
+    const extraLen = view.getUint16(ptr + 30, true);
+    const commentLen = view.getUint16(ptr + 32, true);
+    const localHeaderOffset = view.getUint32(ptr + 42, true);
+    const nameBytes = bytes.subarray(ptr + 46, ptr + 46 + nameLen);
+    const name = new TextDecoder().decode(nameBytes);
+
+    const lNameLen = view.getUint16(localHeaderOffset + 26, true);
+    const lExtraLen = view.getUint16(localHeaderOffset + 28, true);
+    const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
+    const compData = bytes.subarray(dataStart, dataStart + compSize);
+
+    let data;
+    if (compMethod === 0) data = compData;
+    else if (compMethod === 8) data = await inflateRaw(compData);
+    else data = null; // unsupported method — skip
+
+    if (data && !name.endsWith("/")) files.set(name, data);
+    ptr += 46 + nameLen + extraLen + commentLen;
+  }
+  return files;
+}
+
+const NS = {
+  a: "http://schemas.openxmlformats.org/drawingml/2006/main",
+  p: "http://schemas.openxmlformats.org/presentationml/2006/main",
+  r: "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+  rel: "http://schemas.openxmlformats.org/package/2006/relationships",
+};
+
+function parseXml(text) {
+  return new DOMParser().parseFromString(text, "application/xml");
+}
+
+/** Parses a .pptx ArrayBuffer into an ordered array of { title, body, imageBytes, imageMime } */
+async function parsePptx(arrayBuffer, onProgress) {
+  const files = await unzip(arrayBuffer);
+  const dec = new TextDecoder();
+  const readXml = (name) => (files.has(name) ? parseXml(dec.decode(files.get(name))) : null);
+
+  const presDoc = readXml("ppt/presentation.xml");
+  const presRelsDoc = readXml("ppt/_rels/presentation.xml.rels");
+  if (!presDoc || !presRelsDoc) throw new Error("This doesn't look like a valid PowerPoint file.");
+
+  const relMap = {};
+  for (const rel of presRelsDoc.getElementsByTagNameNS(NS.rel, "Relationship")) {
+    relMap[rel.getAttribute("Id")] = rel.getAttribute("Target");
+  }
+
+  const sldIds = [...presDoc.getElementsByTagNameNS(NS.p, "sldId")].map((el) => el.getAttributeNS(NS.r, "id"));
+  const slideTargets = sldIds.map((id) => relMap[id]).filter(Boolean);
+  if (slideTargets.length === 0) throw new Error("No slides found in this file.");
+
+  const results = [];
+  for (let i = 0; i < slideTargets.length; i++) {
+    if (onProgress) onProgress(i + 1, slideTargets.length);
+    const target = slideTargets[i]; // e.g. "slides/slide1.xml"
+    const slidePath = `ppt/${target}`;
+    const slideDoc = readXml(slidePath);
+    if (!slideDoc) continue;
+
+    // extract text, grouped by paragraph
+    const paragraphs = [];
+    for (const p of slideDoc.getElementsByTagNameNS(NS.a, "p")) {
+      const runs = [...p.getElementsByTagNameNS(NS.a, "t")].map((t) => t.textContent).join("");
+      if (runs.trim()) paragraphs.push(runs.trim());
+    }
+    const title = paragraphs[0] || `Slide ${i + 1}`;
+    const body = paragraphs.slice(1).join("\n");
+
+    // find first embedded raster image referenced by this slide
+    const slideName = target.split("/").pop();
+    const relsPath = `ppt/slides/_rels/${slideName}.rels`;
+    let imageBytes = null;
+    let imageMime = null;
+    const relsDoc = readXml(relsPath);
+    if (relsDoc) {
+      for (const rel of relsDoc.getElementsByTagNameNS(NS.rel, "Relationship")) {
+        const type = rel.getAttribute("Type") || "";
+        if (type.endsWith("/image")) {
+          const rawTarget = rel.getAttribute("Target"); // e.g. "../media/image1.png"
+          const mediaPath = new URL(rawTarget, `https://x/ppt/slides/`).pathname.replace(/^\//, "");
+          if (files.has(mediaPath)) {
+            imageBytes = files.get(mediaPath);
+            imageMime = mimeFromExt(mediaPath);
+            break;
+          }
+        }
+      }
+    }
+
+    results.push({ title, body, imageBytes, imageMime });
+  }
+  return results;
+}
+
+function pupilJoinLink(code) {
+  const { origin, pathname } = window.location;
+  return `${origin}${pathname}?role=pupil&code=${code}`;
+}
+
+function teacherLoginLink() {
+  const { origin, pathname } = window.location;
+  return `${origin}${pathname}?role=teacher`;
+}
+
+async function copyToClipboard(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function playDing() {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = "sine";
+    o.frequency.value = 880;
+    g.gain.setValueAtTime(0.001, ctx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.12, ctx.currentTime + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+    o.connect(g);
+    g.connect(ctx.destination);
+    o.start();
+    o.stop(ctx.currentTime + 0.36);
+  } catch {
+    /* ignore */
+  }
+}
+
+/* ---------- Shared decorative bits ---------- */
+
+function FloatingShapes({ variant = "gold" }) {
+  const orbs = Array.from({ length: 4 });
+  const hue = variant === "gold" ? COLORS.gold : COLORS.sky;
+  return (
+    <div className="pointer-events-none absolute inset-0 overflow-hidden">
+      {orbs.map((_, i) => {
+        const left = [8, 62, 30, 78][i];
+        const top = [10, 18, 60, 55][i];
+        const size = [280, 220, 240, 200][i];
+        const dur = 22 + i * 6;
+        const delay = i * 2.5;
+        return (
+          <div
+            key={i}
+            className="jla-orb"
+            style={{
+              left: `${left}%`,
+              top: `${top}%`,
+              width: size,
+              height: size,
+              background: `radial-gradient(circle, ${hue}55 0%, ${hue}00 72%)`,
+              animationDuration: `${dur}s`,
+              animationDelay: `${delay}s`,
+            }}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
+function Mascot({ size = 56 }) {
+  // Refined animated monogram mark — replaces the earlier cartoon mascot
+  const d = size;
+  return (
+    <div className="jla-mark-float" style={{ width: d, height: d }} aria-hidden>
+      <svg viewBox="0 0 100 100" width={d} height={d}>
+        <circle cx="50" cy="50" r="46" fill="none" stroke={COLORS.gold} strokeWidth="1.5" opacity="0.55" />
+        <circle className="jla-mark-ring" cx="50" cy="50" r="38" fill="none" stroke={COLORS.gold} strokeWidth="1" opacity="0.35" strokeDasharray="4 7" />
+        <text x="50" y="58" textAnchor="middle" fontFamily="Fraunces, serif" fontWeight="700" fontSize="28" fill={COLORS.gold}>
+          JLA
+        </text>
+      </svg>
+    </div>
+  );
+}
+
+function Logo({ dark }) {
+  return (
+    <div className="flex items-center gap-2">
+      <div
+        className="flex items-center justify-center rounded-xl font-black"
+        style={{
+          width: 34,
+          height: 34,
+          background: COLORS.gold,
+          color: COLORS.ink,
+          fontFamily: "Fraunces, serif",
+        }}
+      >
+        JLA
+      </div>
+      <div style={{ lineHeight: 1.05 }}>
+        <div
+          className="font-extrabold tracking-tight"
+          style={{ color: dark ? COLORS.cream : COLORS.ink, fontFamily: "Fraunces, serif", fontSize: 15 }}
+        >
+          Joyful Learning Academy
+        </div>
+        <div style={{ color: dark ? COLORS.goldLight : COLORS.gold, fontSize: 10, letterSpacing: 1, fontWeight: 700 }}>
+          LEARN · GROW · THRIVE · EXCEL
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ================= LANDING ================= */
+
+function Landing({ onPick }) {
+  return (
+    <div
+      className="relative min-h-screen flex flex-col items-center justify-center px-6 py-16 overflow-hidden"
+      style={{ background: `linear-gradient(160deg, ${COLORS.inkDeep}, ${COLORS.ink} 60%, #101E45)` }}
+    >
+      <FloatingShapes variant="gold" />
+      <div className="relative z-10 mb-12 text-center max-w-xl">
+        <Logo dark />
+        <h1
+          className="mt-8 text-4xl md:text-[3.25rem] leading-[1.05] font-semibold"
+          style={{ color: COLORS.cream, fontFamily: "Fraunces, serif" }}
+        >
+          The Live Classroom
+        </h1>
+        <p className="mt-3 text-base" style={{ color: "#AEB9DC" }}>
+          Choose how you're joining today.
+        </p>
+      </div>
+
+      <div className="relative z-10 grid md:grid-cols-2 gap-5 w-full max-w-3xl">
+        <button
+          onClick={() => onPick("teacher")}
+          className="jla-door group text-left rounded-2xl p-8 transition-transform"
+          style={{
+            background: "rgba(255,255,255,0.03)",
+            border: `1px solid rgba(201,162,39,0.35)`,
+            backdropFilter: "blur(6px)",
+          }}
+        >
+          <div className="text-xs font-bold tracking-widest" style={{ color: COLORS.gold }}>
+            FOR STAFF
+          </div>
+          <div className="mt-3 font-semibold text-2xl" style={{ color: COLORS.cream, fontFamily: "Fraunces, serif" }}>
+            Staff Room
+          </div>
+          <div className="mt-2 text-sm" style={{ color: "#AEB9DC" }}>
+            Start or run a live class for your pupils
+          </div>
+          <div
+            className="mt-6 inline-flex items-center gap-1.5 text-sm font-semibold group-hover:gap-2.5 transition-all"
+            style={{ color: COLORS.gold }}
+          >
+            Enter <span>→</span>
+          </div>
+        </button>
+
+        <button
+          onClick={() => onPick("pupil")}
+          className="jla-door group text-left rounded-2xl p-8 transition-transform"
+          style={{
+            background: "rgba(255,255,255,0.03)",
+            border: `1px solid rgba(255,255,255,0.16)`,
+            backdropFilter: "blur(6px)",
+          }}
+        >
+          <div className="text-xs font-bold tracking-widest" style={{ color: "#B9C3E4" }}>
+            FOR PUPILS
+          </div>
+          <div className="mt-3 font-semibold text-2xl" style={{ color: COLORS.cream, fontFamily: "Fraunces, serif" }}>
+            Join a Class
+          </div>
+          <div className="mt-2 text-sm" style={{ color: "#AEB9DC" }}>
+            Enter your name and the class code
+          </div>
+          <div className="mt-6 inline-flex items-center gap-1.5 text-sm font-semibold group-hover:gap-2.5 transition-all" style={{ color: COLORS.cream }}>
+            Enter <span>→</span>
+          </div>
+        </button>
+      </div>
+
+      <div className="relative z-10 mt-14">
+        <Mascot size={44} />
+      </div>
+    </div>
+  );
+}
+
+/* ================= TEACHER LOGIN ================= */
+
+function genPasscode() {
+  // avoids ambiguous chars (0/O, 1/I)
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let out = "";
+  for (let i = 0; i < 6; i++) out += chars[Math.floor(Math.random() * chars.length)];
+  return out;
+}
+
+function TeacherLogin({ onBack, onLogin }) {
+  const [loading, setLoading] = useState(true);
+  const [hasAnyStaff, setHasAnyStaff] = useState(false);
+
+  // admin setup fields
+  const [setupName, setSetupName] = useState("");
+  const [setupPass, setSetupPass] = useState("");
+  const [setupPass2, setSetupPass2] = useState("");
+
+  // regular login field
+  const [passcode, setPasscode] = useState("");
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    (async () => {
+      const keys = await safeList("staff:", true);
+      setHasAnyStaff(keys.length > 0);
+      setLoading(false);
+    })();
+  }, []);
+
+  const submitSetup = async () => {
+    if (!setupName.trim()) return setErr("Enter your name.");
+    if (setupPass.trim().length < 4) return setErr("Choose a passcode with at least 4 characters.");
+    if (setupPass.trim() !== setupPass2.trim()) return setErr("Passcodes don't match.");
+    setBusy(true);
+    setErr("");
+    const id = uid();
+    const record = { id, name: setupName.trim(), passcode: setupPass.trim().toUpperCase(), role: "admin", createdAt: Date.now() };
+    const ok = await safeSetRetry(`staff:${id}`, JSON.stringify(record), true);
+    setBusy(false);
+    if (!ok) return setErr("Couldn't save your account — check your connection and try again.");
+    onLogin({ staffId: id, name: record.name, role: "admin" });
+  };
+
+  const submitLogin = async () => {
+    if (!passcode.trim()) return setErr("Enter your passcode.");
+    setBusy(true);
+    setErr("");
+    const keys = await safeList("staff:", true);
+    const records = (await Promise.all(keys.map((k) => safeGet(k, true)))).filter(Boolean).map((v) => JSON.parse(v));
+    const match = records.find((r) => r.passcode === passcode.trim().toUpperCase());
+    setBusy(false);
+    if (!match) return setErr("That passcode isn't recognized. Check with your administrator.");
+    onLogin({ staffId: match.id, name: match.name, role: match.role });
+  };
+
+  const onKey = (e) => {
+    if (e.key === "Enter") (hasAnyStaff ? submitLogin : submitSetup)();
+  };
+
+  if (loading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center" style={{ background: COLORS.ink }}>
+        <div style={{ color: COLORS.gold }} className="font-bold">
+          Loading…
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen flex items-center justify-center px-6 py-10 overflow-y-auto" style={{ background: COLORS.ink }}>
+      <div className="w-full max-w-sm">
+        <button onClick={onBack} className="text-sm mb-6" style={{ color: COLORS.goldLight }}>
+          ← Back
+        </button>
+        <div className="rounded-2xl p-7" style={{ background: COLORS.cream }}>
+          <Logo />
+
+          {!hasAnyStaff ? (
+            <>
+              <h2 className="mt-5 text-xl font-extrabold" style={{ color: COLORS.ink, fontFamily: "Fraunces, serif" }}>
+                Set up your administrator account
+              </h2>
+              <p className="text-xs mt-1" style={{ color: "#9A907A" }}>
+                No staff accounts exist yet — the first account you create becomes the administrator. You'll be able to add other staff afterward.
+              </p>
+              <div className="mt-4 space-y-3">
+                <div>
+                  <label className="text-xs font-bold" style={{ color: COLORS.ink }}>
+                    Your name
+                  </label>
+                  <input
+                    value={setupName}
+                    onChange={(e) => setSetupName(e.target.value)}
+                    onKeyDown={onKey}
+                    className="mt-1 w-full rounded-xl border px-3 py-2 outline-none"
+                    style={{ borderColor: "#DCD3B8" }}
+                    placeholder="e.g. Mr. Solomon"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-bold" style={{ color: COLORS.ink }}>
+                    Choose a passcode
+                  </label>
+                  <input
+                    value={setupPass}
+                    onChange={(e) => setSetupPass(e.target.value)}
+                    onKeyDown={onKey}
+                    type="password"
+                    autoComplete="off"
+                    className="mt-1 w-full rounded-xl border px-3 py-2 outline-none"
+                    style={{ borderColor: "#DCD3B8" }}
+                    placeholder="At least 4 characters"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-bold" style={{ color: COLORS.ink }}>
+                    Confirm passcode
+                  </label>
+                  <input
+                    value={setupPass2}
+                    onChange={(e) => setSetupPass2(e.target.value)}
+                    onKeyDown={onKey}
+                    type="password"
+                    autoComplete="off"
+                    className="mt-1 w-full rounded-xl border px-3 py-2 outline-none"
+                    style={{ borderColor: "#DCD3B8" }}
+                  />
+                </div>
+                {err && <div className="text-sm font-semibold" style={{ color: COLORS.coral }}>{err}</div>}
+                <button
+                  type="button"
+                  onClick={submitSetup}
+                  disabled={busy}
+                  className="w-full rounded-xl py-2.5 font-bold mt-2 disabled:opacity-60"
+                  style={{ background: COLORS.gold, color: COLORS.ink }}
+                >
+                  {busy ? "Creating…" : "Create administrator account"}
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <h2 className="mt-5 text-xl font-extrabold" style={{ color: COLORS.ink, fontFamily: "Fraunces, serif" }}>
+                Staff Login
+              </h2>
+              <div className="mt-4 space-y-3">
+                <div>
+                  <label className="text-xs font-bold" style={{ color: COLORS.ink }}>
+                    Your passcode
+                  </label>
+                  <input
+                    value={passcode}
+                    onChange={(e) => setPasscode(e.target.value)}
+                    onKeyDown={onKey}
+                    type="password"
+                    autoComplete="off"
+                    className="mt-1 w-full rounded-xl border px-3 py-2 outline-none"
+                    style={{ borderColor: "#DCD3B8" }}
+                    placeholder="Your personal passcode"
+                  />
+                  <p className="text-xs mt-1" style={{ color: "#9A907A" }}>
+                    Don't have one? Ask your administrator to add you in Manage Staff.
+                  </p>
+                </div>
+                {err && <div className="text-sm font-semibold" style={{ color: COLORS.coral }}>{err}</div>}
+                <button
+                  type="button"
+                  onClick={submitLogin}
+                  disabled={busy}
+                  className="w-full rounded-xl py-2.5 font-bold mt-2 disabled:opacity-60"
+                  style={{ background: COLORS.gold, color: COLORS.ink }}
+                >
+                  {busy ? "Checking…" : "Log in"}
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ================= TEACHER DASHBOARD ================= */
+
+function TeacherDashboard({ teacherName, teacherRole, staffId, onStart, onResume, recent, onLogout }) {
+  const [tab, setTab] = useState("class");
+  const [subject, setSubject] = useState("maths");
+  const [title, setTitle] = useState("");
+  const [meetLink, setMeetLink] = useState("");
+
+  const [creating, setCreating] = useState(false);
+  const [createErr, setCreateErr] = useState("");
+
+  const create = async () => {
+    setCreating(true);
+    setCreateErr("");
+    const t = title.trim() || `${SUBJECTS.find((s) => s.id === subject).label} Class`;
+    const code = genCode();
+    const meta = {
+      code,
+      subject,
+      title: t,
+      teacherName,
+      meetLink: meetLink.trim(),
+      status: "waiting",
+      createdAt: Date.now(),
+    };
+    const board = { mode: "slide", slideIndex: 0, slides: [{ id: uid(), title: t, body: "" }], drawData: null, worksheetImage: null };
+
+    const metaOk = await safeSet(`class:${code}:meta`, JSON.stringify(meta), true);
+    const boardOk = await safeSet(`class:${code}:board`, JSON.stringify(board), true);
+
+    if (!metaOk || !boardOk) {
+      setCreating(false);
+      setCreateErr("Couldn't save the class — check your connection and try again.");
+      return;
+    }
+
+    // confirm it's actually readable before navigating (guards against storage lag)
+    let confirmed = false;
+    for (let i = 0; i < 5; i++) {
+      const check = await safeGet(`class:${code}:meta`, true);
+      if (check) {
+        confirmed = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 400));
+    }
+
+    setCreating(false);
+    if (!confirmed) {
+      setCreateErr(`Class ${code} was created but isn't loading back yet. Wait a moment and tap "Create class" again, or try Resume if it appears below.`);
+      return;
+    }
+    onStart(code);
+  };
+
+  return (
+    <div className="min-h-screen" style={{ background: "#F4F1E7" }}>
+      <div className="px-6 py-4 flex items-center justify-between" style={{ background: COLORS.ink }}>
+        <Logo dark />
+        <div className="flex items-center gap-4">
+          <span className="text-sm flex items-center gap-2" style={{ color: "#C9D2EE" }}>
+            {teacherName}
+            {teacherRole === "admin" && (
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full" style={{ background: COLORS.gold, color: COLORS.ink }}>
+                ADMIN
+              </span>
+            )}
+          </span>
+          <button onClick={onLogout} className="text-sm font-semibold" style={{ color: COLORS.goldLight }}>
+            Log out
+          </button>
+        </div>
+      </div>
+
+      {teacherRole === "admin" && (
+        <div className="max-w-3xl mx-auto px-6 pt-6 flex gap-2">
+          <button
+            onClick={() => setTab("class")}
+            className="px-4 py-2 rounded-full text-sm font-bold"
+            style={{ background: tab === "class" ? COLORS.ink : "#F1EEE3", color: tab === "class" ? COLORS.gold : "#6B6250" }}
+          >
+            Start a Class
+          </button>
+          <button
+            onClick={() => setTab("staff")}
+            className="px-4 py-2 rounded-full text-sm font-bold"
+            style={{ background: tab === "staff" ? COLORS.ink : "#F1EEE3", color: tab === "staff" ? COLORS.gold : "#6B6250" }}
+          >
+            Manage Staff
+          </button>
+        </div>
+      )}
+
+      {tab === "staff" && teacherRole === "admin" ? (
+        <StaffManager currentStaffId={staffId} />
+      ) : (
+      <div className="max-w-3xl mx-auto px-6 py-10">
+        <h1 className="text-2xl font-extrabold" style={{ color: COLORS.ink, fontFamily: "Fraunces, serif" }}>
+          Start a new live class
+        </h1>
+        <p className="text-sm mt-1" style={{ color: "#6B6250" }}>
+          Pick a subject, name the class, and go live — pupils join with a 4-digit code.
+        </p>
+
+        <div className="mt-6 rounded-2xl p-6" style={{ background: "#fff", boxShadow: "0 4px 20px rgba(18,34,79,0.08)" }}>
+          <div className="text-xs font-bold mb-2" style={{ color: COLORS.ink }}>
+            SUBJECT
+          </div>
+          <div className="flex gap-2 flex-wrap">
+            {SUBJECTS.map((s) => (
+              <button
+                key={s.id}
+                onClick={() => setSubject(s.id)}
+                className="px-4 py-2 rounded-full text-sm font-bold transition-all"
+                style={{
+                  background: subject === s.id ? s.color : "#F1EEE3",
+                  color: subject === s.id ? "#fff" : "#5B5340",
+                }}
+              >
+                {s.emoji} {s.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="mt-5">
+            <label className="text-xs font-bold" style={{ color: COLORS.ink }}>
+              CLASS TITLE
+            </label>
+            <input
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="e.g. Fractions — Adding Like Denominators"
+              className="mt-1 w-full rounded-xl border px-3 py-2 outline-none"
+              style={{ borderColor: "#E4DEC9" }}
+            />
+          </div>
+
+          <div className="mt-4">
+            <label className="text-xs font-bold" style={{ color: COLORS.ink }}>
+              VIDEO / AUDIO CALL LINK (OPTIONAL — ZOOM, GOOGLE MEET, ETC.)
+            </label>
+            <input
+              value={meetLink}
+              onChange={(e) => setMeetLink(e.target.value)}
+              placeholder="https://meet.google.com/..."
+              className="mt-1 w-full rounded-xl border px-3 py-2 outline-none"
+              style={{ borderColor: "#E4DEC9" }}
+            />
+            <p className="text-xs mt-1" style={{ color: "#9A907A" }}>
+              Pupils will see a "Join video call" button on their screen that opens this link.
+            </p>
+          </div>
+
+          {createErr && (
+            <div className="mt-4 text-sm font-semibold px-3 py-2 rounded-lg" style={{ background: "#FFECEA", color: COLORS.coral }}>
+              {createErr}
+            </div>
+          )}
+          <button
+            onClick={create}
+            disabled={creating}
+            className="mt-6 w-full rounded-xl py-3 font-extrabold disabled:opacity-60"
+            style={{ background: COLORS.ink, color: COLORS.gold }}
+          >
+            {creating ? "Creating class…" : "Create class & go to board →"}
+          </button>
+        </div>
+
+        {recent.length > 0 && (
+          <div className="mt-10">
+            <h2 className="text-sm font-extrabold" style={{ color: COLORS.ink }}>
+              RESUME A CLASS FROM TODAY
+            </h2>
+            <div className="mt-3 space-y-2">
+              {recent.map((c) => (
+                <button
+                  key={c.code}
+                  onClick={() => onResume(c.code)}
+                  className="w-full flex items-center justify-between rounded-xl px-4 py-3 text-left"
+                  style={{ background: "#fff", boxShadow: "0 2px 8px rgba(18,34,79,0.06)" }}
+                >
+                  <span className="font-semibold" style={{ color: COLORS.ink }}>
+                    {c.title}
+                  </span>
+                  <span
+                    className="text-xs font-bold px-3 py-1 rounded-full"
+                    style={{ background: "#F1EEE3", color: COLORS.ink }}
+                  >
+                    Code {c.code}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+      )}
+    </div>
+  );
+}
+
+/* ================= STAFF MANAGER (admin only) ================= */
+
+function StaffManager({ currentStaffId }) {
+  const [staff, setStaff] = useState(null);
+  const [name, setName] = useState("");
+  const [role, setRole] = useState("teacher");
+  const [adding, setAdding] = useState(false);
+  const [err, setErr] = useState("");
+  const [justAdded, setJustAdded] = useState(null);
+
+  const load = useCallback(async () => {
+    const keys = await safeList("staff:", true);
+    const records = (await Promise.all(keys.map((k) => safeGet(k, true)))).filter(Boolean).map((v) => JSON.parse(v));
+    records.sort((a, b) => a.createdAt - b.createdAt);
+    setStaff(records);
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const addStaff = async () => {
+    if (!name.trim()) return setErr("Enter a name.");
+    setErr("");
+    setAdding(true);
+    const id = uid();
+    const passcode = genPasscode();
+    const record = { id, name: name.trim(), passcode, role, createdAt: Date.now() };
+    const ok = await safeSetRetry(`staff:${id}`, JSON.stringify(record), true);
+    setAdding(false);
+    if (!ok) return setErr("Couldn't save that — check your connection and try again.");
+    setName("");
+    setRole("teacher");
+    setJustAdded(record);
+    load();
+  };
+
+  const removeStaff = async (rec) => {
+    if (rec.id === currentStaffId) return; // can't remove yourself
+    await safeDelete(`staff:${rec.id}`, true);
+    load();
+  };
+
+  const [linkCopied, setLinkCopied] = useState(false);
+  const copyStaffLink = async () => {
+    const ok = await copyToClipboard(teacherLoginLink());
+    setLinkCopied(ok);
+    setTimeout(() => setLinkCopied(false), 2000);
+  };
+
+  return (
+    <div className="max-w-3xl mx-auto px-6 py-10">
+      <div className="flex items-start justify-between flex-wrap gap-3">
+        <div>
+          <h1 className="text-2xl font-extrabold" style={{ color: COLORS.ink, fontFamily: "Fraunces, serif" }}>
+            Manage Staff
+          </h1>
+          <p className="text-sm mt-1" style={{ color: "#6B6250" }}>
+            Add other teachers so they can log in and run their own live classes.
+          </p>
+        </div>
+        <button
+          onClick={copyStaffLink}
+          className="text-xs font-bold px-4 py-2 rounded-full whitespace-nowrap"
+          style={{ background: COLORS.ink, color: COLORS.gold }}
+        >
+          {linkCopied ? "✓ Link copied" : "🔗 Copy staff sign-in link"}
+        </button>
+      </div>
+
+      <div className="mt-6 rounded-2xl p-6" style={{ background: "#fff", boxShadow: "0 4px 20px rgba(18,34,79,0.08)" }}>
+        <div className="flex gap-3 flex-wrap items-end">
+          <div className="flex-1 min-w-[180px]">
+            <label className="text-xs font-bold" style={{ color: COLORS.ink }}>
+              STAFF NAME
+            </label>
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="e.g. Mrs. Adeyemi"
+              className="mt-1 w-full rounded-xl border px-3 py-2 outline-none"
+              style={{ borderColor: "#E4DEC9" }}
+            />
+          </div>
+          <div>
+            <label className="text-xs font-bold" style={{ color: COLORS.ink }}>
+              ROLE
+            </label>
+            <select
+              value={role}
+              onChange={(e) => setRole(e.target.value)}
+              className="mt-1 w-full rounded-xl border px-3 py-2 outline-none"
+              style={{ borderColor: "#E4DEC9" }}
+            >
+              <option value="teacher">Teacher</option>
+              <option value="admin">Administrator</option>
+            </select>
+          </div>
+          <button
+            onClick={addStaff}
+            disabled={adding}
+            className="rounded-xl px-5 py-2 font-extrabold disabled:opacity-60"
+            style={{ background: COLORS.ink, color: COLORS.gold }}
+          >
+            {adding ? "Adding…" : "+ Add staff"}
+          </button>
+        </div>
+        {err && <div className="mt-3 text-sm font-semibold" style={{ color: COLORS.coral }}>{err}</div>}
+
+        {justAdded && (
+          <div className="mt-4 rounded-xl p-4" style={{ background: "#FFF4D6", border: `2px solid ${COLORS.gold}` }}>
+            <div className="text-sm font-bold" style={{ color: COLORS.ink }}>
+              {justAdded.name} added — share this passcode with them:
+            </div>
+            <div className="mt-1 text-2xl font-black tracking-widest" style={{ color: COLORS.ink, fontFamily: "Fraunces, serif" }}>
+              {justAdded.passcode}
+            </div>
+            <div className="text-xs mt-1" style={{ color: "#6B6250" }}>
+              They'll log in from Staff Room using just this passcode.
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="mt-8">
+        <h2 className="text-sm font-extrabold" style={{ color: COLORS.ink }}>
+          ALL STAFF
+        </h2>
+        <div className="mt-3 space-y-2">
+          {staff === null && <div className="text-sm" style={{ color: "#9A907A" }}>Loading…</div>}
+          {staff?.map((s) => (
+            <div key={s.id} className="flex items-center justify-between rounded-xl px-4 py-3" style={{ background: "#fff", boxShadow: "0 2px 8px rgba(18,34,79,0.06)" }}>
+              <div>
+                <div className="font-semibold flex items-center gap-2" style={{ color: COLORS.ink }}>
+                  {s.name}
+                  {s.role === "admin" && (
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full" style={{ background: COLORS.gold, color: COLORS.ink }}>
+                      ADMIN
+                    </span>
+                  )}
+                  {s.id === currentStaffId && (
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full" style={{ background: "#F1EEE3", color: "#6B6250" }}>
+                      YOU
+                    </span>
+                  )}
+                </div>
+                <div className="text-xs mt-0.5 tracking-widest font-bold" style={{ color: "#9A907A" }}>
+                  PASSCODE: {s.passcode}
+                </div>
+              </div>
+              <button
+                onClick={() => removeStaff(s)}
+                disabled={s.id === currentStaffId}
+                className="text-xs font-bold px-3 py-1.5 rounded-full disabled:opacity-30"
+                style={{ background: "#FFECEA", color: COLORS.coral }}
+              >
+                Remove
+              </button>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ================= TEACHER LIVE ================= */
+
+function TeacherLive({ code, onExit }) {
+  const [meta, setMeta] = useState(null);
+  const [board, setBoard] = useState(null);
+  const [pupils, setPupils] = useState([]);
+  const [reactions, setReactions] = useState([]);
+  const [draftTitle, setDraftTitle] = useState("");
+  const [draftBody, setDraftBody] = useState("");
+  const canvasRef = useRef(null);
+  const drawing = useRef(false);
+  const [brushColor, setBrushColor] = useState(COLORS.ink);
+  const [currentSlideImg, setCurrentSlideImg] = useState(null);
+  const slideImgCache = useRef(new Map());
+  const [importing, setImporting] = useState(false);
+  const [importProgress, setImportProgress] = useState("");
+  const [importErr, setImportErr] = useState("");
+  const [linkCopied, setLinkCopied] = useState(false);
+  const pptxInputRef = useRef(null);
+  const slideImagesInputRef = useRef(null);
+
+  const refresh = useCallback(async () => {
+    const m = await safeGet(`class:${code}:meta`, true);
+    if (m) setMeta(JSON.parse(m));
+    const b = await safeGet(`class:${code}:board`, true);
+    if (b) setBoard(JSON.parse(b));
+
+    const pupilKeys = await safeList(`class:${code}:pupil:`, true);
+    const pupilData = await Promise.all(
+      pupilKeys.map(async (k) => {
+        const v = await safeGet(k, true);
+        return v ? JSON.parse(v) : null;
+      })
+    );
+    setPupils(pupilData.filter(Boolean).sort((a, b2) => a.joinedAt - b2.joinedAt));
+
+    const reactKeys = await safeList(`class:${code}:reaction:`, true);
+    if (reactKeys.length) {
+      const reactData = await Promise.all(
+        reactKeys.map(async (k) => {
+          const v = await safeGet(k, true);
+          return v ? { key: k, ...JSON.parse(v) } : null;
+        })
+      );
+      const fresh = reactData.filter(Boolean);
+      setReactions((prev) => {
+        const existingKeys = new Set(prev.map((r) => r.key));
+        const toAdd = fresh.filter((r) => !existingKeys.has(r.key));
+        return [...prev, ...toAdd];
+      });
+      // clean up reactions older than 4s from storage
+      const now = Date.now();
+      fresh.forEach((r) => {
+        if (now - r.ts > 4000) safeDelete(r.key, true);
+      });
+    }
+  }, [code]);
+
+  useEffect(() => {
+    refresh();
+    const t = setInterval(refresh, 2200);
+    return () => clearInterval(t);
+  }, [refresh]);
+
+  useEffect(() => {
+    if (board?.slides?.[board.slideIndex]) {
+      setDraftTitle(board.slides[board.slideIndex].title || "");
+      setDraftBody(board.slides[board.slideIndex].body || "");
+    }
+  }, [board?.slideIndex, board?.slides?.length]);
+
+  // fetch (and cache) the image for whichever slide is currently showing
+  useEffect(() => {
+    const slide = board?.slides?.[board?.slideIndex];
+    if (!slide) return;
+    if (!slide.hasImage) {
+      setCurrentSlideImg(null);
+      return;
+    }
+    if (slideImgCache.current.has(slide.id)) {
+      setCurrentSlideImg(slideImgCache.current.get(slide.id));
+      return;
+    }
+    let cancelled = false;
+    safeGet(`class:${code}:slideimg:${slide.id}`, true).then((val) => {
+      if (cancelled || !val) return;
+      slideImgCache.current.set(slide.id, val);
+      setCurrentSlideImg(val);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [code, board?.slideIndex, board?.slides]);
+
+  const saveBoard = async (nextBoard) => {
+    setBoard(nextBoard);
+    await safeSet(`class:${code}:board`, JSON.stringify(nextBoard), true);
+  };
+
+  const goLive = async () => {
+    const next = { ...meta, status: "live" };
+    setMeta(next);
+    await safeSet(`class:${code}:meta`, JSON.stringify(next), true);
+  };
+  const endClass = async () => {
+    const next = { ...meta, status: "ended" };
+    setMeta(next);
+    await safeSet(`class:${code}:meta`, JSON.stringify(next), true);
+  };
+
+  const setMode = (mode) => saveBoard({ ...board, mode });
+
+  const updateCurrentSlide = (title, body) => {
+    const slides = board.slides.map((s, i) => (i === board.slideIndex ? { ...s, title, body } : s));
+    saveBoard({ ...board, slides });
+  };
+
+  const addSlide = () => {
+    const slides = [...board.slides, { id: uid(), title: "New slide", body: "" }];
+    saveBoard({ ...board, slides, slideIndex: slides.length - 1 });
+  };
+  const deleteSlide = () => {
+    if (board.slides.length <= 1) return;
+    const slides = board.slides.filter((_, i) => i !== board.slideIndex);
+    saveBoard({ ...board, slides, slideIndex: Math.max(0, board.slideIndex - 1) });
+  };
+  const nav = (dir) => {
+    const idx = Math.max(0, Math.min(board.slides.length - 1, board.slideIndex + dir));
+    saveBoard({ ...board, slideIndex: idx });
+  };
+
+  const onWorksheetUpload = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const dataUrl = await resizeImageFile(file, 1100, 0.75);
+    saveBoard({ ...board, worksheetImage: dataUrl, mode: "worksheet" });
+  };
+
+  const onSlideImageUpload = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const dataUrl = await resizeImageFile(file, 900, 0.72);
+    const slide = board.slides[board.slideIndex];
+    const ok = await safeSetRetry(`class:${code}:slideimg:${slide.id}`, dataUrl, true);
+    if (!ok) {
+      setImportErr("That image didn't save — check your connection and try again.");
+      return;
+    }
+    slideImgCache.current.set(slide.id, dataUrl);
+    setCurrentSlideImg(dataUrl);
+    const slides = board.slides.map((s, i) => (i === board.slideIndex ? { ...s, hasImage: true } : s));
+    saveBoard({ ...board, slides });
+  };
+
+  const importPptx = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = ""; // allow re-selecting the same file later
+    setImportErr("");
+    setImporting(true);
+    setImportProgress("Reading file…");
+    try {
+      const buf = await file.arrayBuffer();
+      const parsed = await parsePptx(buf, (n, total) => setImportProgress(`Reading slide ${n} of ${total}…`));
+
+      const newSlides = [];
+      const failed = [];
+      for (let i = 0; i < parsed.length; i++) {
+        const p = parsed[i];
+        const slideId = uid();
+        const hasImage = !!p.imageBytes;
+        let imageOk = true;
+        if (hasImage) {
+          setImportProgress(`Saving images — slide ${i + 1} of ${parsed.length}…`);
+          try {
+            const rawDataUrl = bytesToDataUrl(p.imageBytes, p.imageMime);
+            const resized = await resizeDataUrl(rawDataUrl, 900, 0.72);
+            const ok = await safeSetRetry(`class:${code}:slideimg:${slideId}`, resized, true);
+            if (ok) slideImgCache.current.set(slideId, resized);
+            else imageOk = false;
+          } catch {
+            imageOk = false;
+          }
+        }
+        if (!imageOk) failed.push(i + 1);
+        newSlides.push({ id: slideId, title: p.title, body: p.body, hasImage: hasImage && imageOk });
+      }
+
+      await saveBoard({ ...board, mode: "slide", slideIndex: 0, slides: newSlides });
+      setImporting(false);
+      setImportProgress("");
+      setImportErr(
+        failed.length
+          ? `Imported all ${parsed.length} slides' text. The image on slide${failed.length > 1 ? "s" : ""} ${failed.join(", ")} didn't save — you can add it manually with "Add image to this slide."`
+          : ""
+      );
+    } catch (err) {
+      setImporting(false);
+      setImportProgress("");
+      setImportErr(err.message || "Couldn't read that PowerPoint file.");
+    }
+  };
+
+  const importSlideImages = async (e) => {
+    const files = Array.from(e.target.files || []);
+    if (!files.length) return;
+    e.target.value = "";
+    setImportErr("");
+    setImporting(true);
+    // keep the order the user selected them in (usually alphabetical/filename order)
+    const sorted = [...files].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    try {
+      const newSlides = [];
+      const failed = [];
+      for (let i = 0; i < sorted.length; i++) {
+        setImportProgress(`Adding slide ${i + 1} of ${sorted.length}…`);
+        const dataUrl = await resizeImageFile(sorted[i], 1400, 0.82);
+        const slideId = uid();
+        const ok = await safeSetRetry(`class:${code}:slideimg:${slideId}`, dataUrl, true);
+        if (ok) {
+          slideImgCache.current.set(slideId, dataUrl);
+        } else {
+          failed.push(i + 1);
+        }
+        newSlides.push({ id: slideId, title: "", body: "", hasImage: ok, fullBleed: true });
+      }
+      await saveBoard({ ...board, mode: "slide", slideIndex: 0, slides: newSlides });
+      setImporting(false);
+      setImportProgress("");
+      setImportErr(
+        failed.length
+          ? `Added ${sorted.length - failed.length} of ${sorted.length} slides. Slide${failed.length > 1 ? "s" : ""} ${failed.join(", ")} didn't save — try re-selecting just ${failed.length > 1 ? "those files" : "that file"} and importing again.`
+          : ""
+      );
+    } catch (err) {
+      setImporting(false);
+      setImportProgress("");
+      setImportErr("Couldn't load one or more of those images.");
+    }
+  };
+
+  // --- drawing ---
+  const getPos = (e) => {
+    const canvas = canvasRef.current;
+    const rect = canvas.getBoundingClientRect();
+    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+    const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+    return { x: (clientX - rect.left) * (canvas.width / rect.width), y: (clientY - rect.top) * (canvas.height / rect.height) };
+  };
+  const startDraw = (e) => {
+    drawing.current = true;
+    const ctx = canvasRef.current.getContext("2d");
+    const { x, y } = getPos(e);
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+  };
+  const moveDraw = (e) => {
+    if (!drawing.current) return;
+    const ctx = canvasRef.current.getContext("2d");
+    const { x, y } = getPos(e);
+    ctx.lineTo(x, y);
+    ctx.strokeStyle = brushColor;
+    ctx.lineWidth = 4;
+    ctx.lineCap = "round";
+    ctx.stroke();
+  };
+  const endDraw = async () => {
+    if (!drawing.current) return;
+    drawing.current = false;
+    const dataUrl = canvasRef.current.toDataURL("image/png");
+    await saveBoard({ ...board, drawData: dataUrl });
+  };
+  const clearCanvas = async () => {
+    const ctx = canvasRef.current.getContext("2d");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+    await saveBoard({ ...board, drawData: null });
+  };
+  useEffect(() => {
+    if (board?.mode === "draw" && canvasRef.current) {
+      const ctx = canvasRef.current.getContext("2d");
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+      if (board.drawData) {
+        const img = new Image();
+        img.onload = () => ctx.drawImage(img, 0, 0, canvasRef.current.width, canvasRef.current.height);
+        img.src = board.drawData;
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [board?.mode]);
+
+  const handRaised = pupils.filter((p) => p.handRaised);
+  const prevHandCount = useRef(0);
+  useEffect(() => {
+    if (handRaised.length > prevHandCount.current) playDing();
+    prevHandCount.current = handRaised.length;
+  }, [handRaised.length]);
+
+  const [loadWaitMs, setLoadWaitMs] = useState(0);
+  useEffect(() => {
+    if (meta && board) return;
+    const start = Date.now();
+    const t = setInterval(() => setLoadWaitMs(Date.now() - start), 500);
+    return () => clearInterval(t);
+  }, [meta, board]);
+
+  if (!meta || !board) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center gap-4 px-6 text-center" style={{ background: COLORS.ink }}>
+        <div style={{ color: COLORS.gold }} className="font-bold">
+          Loading class…
+        </div>
+        {loadWaitMs > 5000 && (
+          <div className="max-w-xs">
+            <p className="text-sm" style={{ color: "#9AA6D0" }}>
+              This is taking longer than expected — code <span className="font-bold" style={{ color: COLORS.cream }}>{code}</span> may not have saved.
+            </p>
+            <div className="mt-3 flex gap-2 justify-center">
+              <button onClick={refresh} className="px-4 py-2 rounded-full text-sm font-bold" style={{ background: COLORS.gold, color: COLORS.ink }}>
+                Retry
+              </button>
+              <button onClick={onExit} className="px-4 py-2 rounded-full text-sm font-bold" style={{ background: "#22305F", color: COLORS.cream }}>
+                Back to dashboard
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const subj = SUBJECTS.find((s) => s.id === meta.subject) || SUBJECTS[0];
+  const slide = board.slides?.[board.slideIndex];
+
+  return (
+    <div className="min-h-screen flex flex-col" style={{ background: "#EDE9DC" }}>
+      {/* top bar */}
+      <div className="flex items-center justify-between px-5 py-3 flex-wrap gap-2" style={{ background: COLORS.ink }}>
+        <div className="flex items-center gap-3">
+          <Logo dark />
+          <span className="hidden md:inline-block h-6 w-px" style={{ background: "#33417A" }} />
+          <div className="hidden md:block">
+            <div className="text-sm font-bold" style={{ color: COLORS.cream }}>
+              {meta.title}
+            </div>
+            <div className="text-xs" style={{ color: "#9AA6D0" }}>
+              {subj.emoji} {subj.label}
+            </div>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <div
+            className="px-3 py-1.5 rounded-full text-sm font-extrabold tracking-widest"
+            style={{ background: "#0000002a", color: COLORS.gold }}
+          >
+            CODE {code}
+          </div>
+          <button
+            onClick={async () => {
+              const ok = await copyToClipboard(pupilJoinLink(code));
+              setLinkCopied(ok);
+              setTimeout(() => setLinkCopied(false), 2000);
+            }}
+            className="px-3 py-1.5 rounded-full text-sm font-bold"
+            style={{ background: "#0000002a", color: COLORS.cream }}
+          >
+            {linkCopied ? "✓ Link copied" : "🔗 Copy pupil link"}
+          </button>
+          <div
+            className="px-3 py-1.5 rounded-full text-sm font-bold flex items-center gap-1.5"
+            style={{ background: "#0000002a", color: COLORS.cream }}
+          >
+            <span
+              className={meta.status === "live" ? "jla-pulse-dot" : ""}
+              style={{
+                width: 8,
+                height: 8,
+                borderRadius: 9999,
+                background: meta.status === "live" ? COLORS.grass : "#8A8A8A",
+                display: "inline-block",
+              }}
+            />
+            {pupils.length} joined
+          </div>
+          {meta.status !== "live" ? (
+            <button onClick={goLive} className="px-4 py-1.5 rounded-full text-sm font-extrabold" style={{ background: COLORS.grass, color: "#fff" }}>
+              ● Go Live
+            </button>
+          ) : (
+            <button onClick={endClass} className="px-4 py-1.5 rounded-full text-sm font-extrabold" style={{ background: COLORS.coral, color: "#fff" }}>
+              End class
+            </button>
+          )}
+          <button onClick={onExit} className="text-sm font-semibold" style={{ color: "#9AA6D0" }}>
+            Exit
+          </button>
+        </div>
+      </div>
+
+      <div className="flex-1 grid lg:grid-cols-[1fr_300px] gap-4 p-4">
+        {/* board area */}
+        <div className="rounded-2xl overflow-hidden flex flex-col" style={{ background: "#fff", boxShadow: "0 4px 24px rgba(18,34,79,0.10)" }}>
+          <div className="flex items-center gap-2 px-4 py-2 border-b flex-wrap" style={{ borderColor: "#EEE8D6" }}>
+            {[
+              { id: "slide", label: "📝 Slide" },
+              { id: "draw", label: "✏️ Whiteboard" },
+              { id: "worksheet", label: "📄 Worksheet" },
+            ].map((m) => (
+              <button
+                key={m.id}
+                onClick={() => setMode(m.id)}
+                className="px-3 py-1.5 rounded-full text-xs font-bold"
+                style={{
+                  background: board.mode === m.id ? COLORS.ink : "#F1EEE3",
+                  color: board.mode === m.id ? COLORS.gold : "#6B6250",
+                }}
+              >
+                {m.label}
+              </button>
+            ))}
+            <span className="w-px h-5 mx-1" style={{ background: "#DDD5BC" }} />
+            <button
+              onClick={() => slideImagesInputRef.current?.click()}
+              disabled={importing}
+              className="px-3 py-1.5 rounded-full text-xs font-bold disabled:opacity-60"
+              style={{ background: COLORS.ink, color: COLORS.gold }}
+              title="Exact visual match — upload images of each slide (e.g. exported from PowerPoint)"
+            >
+              {importing ? importProgress || "Importing…" : "🖼️ Import slide images (exact match)"}
+            </button>
+            <input ref={slideImagesInputRef} type="file" accept="image/*" multiple className="hidden" onChange={importSlideImages} />
+            <button
+              onClick={() => pptxInputRef.current?.click()}
+              disabled={importing}
+              className="px-3 py-1.5 rounded-full text-xs font-bold disabled:opacity-60"
+              style={{ background: COLORS.gold, color: COLORS.ink }}
+              title="Quick text import — pulls titles, text and one image per slide, editable afterward"
+            >
+              {importing ? importProgress || "Importing…" : "📤 Import PowerPoint (text)"}
+            </button>
+            <input ref={pptxInputRef} type="file" accept=".pptx" className="hidden" onChange={importPptx} />
+          </div>
+          {importErr && (
+            <div className="px-4 py-2 text-xs font-semibold" style={{ background: "#FFECEA", color: COLORS.coral }}>
+              {importErr}
+            </div>
+          )}
+          {!importing && (
+            <div className="px-4 pt-1 text-[11px]" style={{ color: "#9A907A" }}>
+              For a pixel-perfect match to your PowerPoint, export it as images first (PowerPoint: File → Export → Change File Type → PNG → "Every Slide") then use "Import slide images."
+            </div>
+          )}
+
+          <div
+            className="jla-board-frame flex-1 m-4 rounded-2xl relative overflow-hidden"
+            style={{ background: COLORS.paper, border: `1px solid ${COLORS.gold}`, boxShadow: "0 1px 0 " + COLORS.gold + " inset, 0 20px 50px rgba(15,31,74,0.12)", minHeight: 420 }}
+          >
+            {board.mode === "slide" && slide && slide.fullBleed && (
+              <div key={slide.id} className="jla-slide-in h-full flex items-center justify-center p-3" style={{ background: "#111" }}>
+                {currentSlideImg ? (
+                  <img src={currentSlideImg} alt="" className="max-h-full max-w-full object-contain rounded" />
+                ) : (
+                  <div style={{ color: "#9A907A" }}>Loading slide…</div>
+                )}
+              </div>
+            )}
+
+            {board.mode === "slide" && slide && !slide.fullBleed && (
+              <div key={slide.id} className="jla-slide-in h-full flex flex-col p-8">
+                <input
+                  value={draftTitle}
+                  onChange={(e) => {
+                    setDraftTitle(e.target.value);
+                    updateCurrentSlide(e.target.value, draftBody);
+                  }}
+                  className="text-2xl font-extrabold bg-transparent outline-none border-b border-transparent focus:border-gray-300 pb-1"
+                  style={{ color: COLORS.ink, fontFamily: "Fraunces, serif" }}
+                  placeholder="Slide title…"
+                />
+                <textarea
+                  value={draftBody}
+                  onChange={(e) => {
+                    setDraftBody(e.target.value);
+                    updateCurrentSlide(draftTitle, e.target.value);
+                  }}
+                  className="mt-4 flex-1 bg-transparent outline-none resize-none text-lg leading-relaxed"
+                  style={{ color: "#3B3626" }}
+                  placeholder="Write what you're teaching — one point per line…"
+                />
+                {currentSlideImg && (
+                  <img src={currentSlideImg} alt="" className="mt-3 max-h-48 object-contain rounded-lg self-start" />
+                )}
+                <label className="mt-2 text-xs font-bold cursor-pointer inline-flex w-fit items-center gap-1" style={{ color: COLORS.sky }}>
+                  📎 Add image to this slide
+                  <input type="file" accept="image/*" className="hidden" onChange={onSlideImageUpload} />
+                </label>
+              </div>
+            )}
+
+            {board.mode === "draw" && (
+              <div className="h-full flex flex-col p-4">
+                <div className="flex items-center gap-2 mb-2">
+                  {[COLORS.ink, COLORS.coral, COLORS.sky, COLORS.grass, COLORS.gold].map((c) => (
+                    <button
+                      key={c}
+                      onClick={() => setBrushColor(c)}
+                      className="w-7 h-7 rounded-full border-2"
+                      style={{ background: c, borderColor: brushColor === c ? "#000" : "transparent" }}
+                    />
+                  ))}
+                  <button onClick={clearCanvas} className="ml-auto text-xs font-bold px-3 py-1 rounded-full" style={{ background: "#F1EEE3", color: "#6B6250" }}>
+                    Clear board
+                  </button>
+                </div>
+                <canvas
+                  ref={canvasRef}
+                  width={1000}
+                  height={600}
+                  className="w-full flex-1 rounded-xl border touch-none"
+                  style={{ borderColor: "#EEE8D6", cursor: "crosshair" }}
+                  onMouseDown={startDraw}
+                  onMouseMove={moveDraw}
+                  onMouseUp={endDraw}
+                  onMouseLeave={endDraw}
+                  onTouchStart={startDraw}
+                  onTouchMove={moveDraw}
+                  onTouchEnd={endDraw}
+                />
+              </div>
+            )}
+
+            {board.mode === "worksheet" && (
+              <div className="h-full flex flex-col items-center justify-center p-6">
+                {board.worksheetImage ? (
+                  <img src={board.worksheetImage} alt="Worksheet" className="max-h-[520px] rounded-lg shadow" />
+                ) : (
+                  <div className="text-center" style={{ color: "#9A907A" }}>
+                    No worksheet uploaded yet
+                  </div>
+                )}
+                <label className="mt-4 text-xs font-bold cursor-pointer px-4 py-2 rounded-full" style={{ background: COLORS.ink, color: COLORS.gold }}>
+                  Upload worksheet image
+                  <input type="file" accept="image/*" className="hidden" onChange={onWorksheetUpload} />
+                </label>
+              </div>
+            )}
+
+            {/* reactions overlay */}
+            <div className="absolute inset-x-0 bottom-0 h-0 pointer-events-none">
+              {reactions.map((r) => (
+                <span key={r.key} className="jla-float-up absolute text-3xl" style={{ left: `${(r.seed || 50) % 90}%` }}>
+                  {r.emoji}
+                </span>
+              ))}
+            </div>
+          </div>
+
+          {board.mode === "slide" && (
+            <div className="flex items-center justify-center gap-3 pb-4">
+              <button onClick={() => nav(-1)} disabled={board.slideIndex === 0} className="px-3 py-1.5 rounded-full text-sm font-bold disabled:opacity-30" style={{ background: "#F1EEE3", color: COLORS.ink }}>
+                ← Prev
+              </button>
+              <span className="text-xs font-bold" style={{ color: "#6B6250" }}>
+                Slide {board.slideIndex + 1} / {board.slides.length}
+              </span>
+              <button onClick={() => nav(1)} disabled={board.slideIndex === board.slides.length - 1} className="px-3 py-1.5 rounded-full text-sm font-bold disabled:opacity-30" style={{ background: "#F1EEE3", color: COLORS.ink }}>
+                Next →
+              </button>
+              <span className="w-px h-5" style={{ background: "#DDD5BC" }} />
+              <button onClick={addSlide} className="px-3 py-1.5 rounded-full text-sm font-bold" style={{ background: COLORS.gold, color: COLORS.ink }}>
+                + New slide
+              </button>
+              <button onClick={deleteSlide} className="px-3 py-1.5 rounded-full text-sm font-bold" style={{ background: "#F1EEE3", color: COLORS.coral }}>
+                Delete
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* sidebar */}
+        <div className="flex flex-col gap-4">
+          <div className="rounded-2xl p-4" style={{ background: "#fff", boxShadow: "0 4px 24px rgba(18,34,79,0.10)" }}>
+            <div className="text-xs font-extrabold mb-2" style={{ color: COLORS.ink }}>
+              CLASS ({pupils.length})
+            </div>
+            {pupils.length === 0 && <div className="text-xs" style={{ color: "#9A907A" }}>Waiting for pupils to join…</div>}
+            <div className="space-y-1.5 max-h-64 overflow-y-auto">
+              {pupils.map((p) => (
+                <div key={p.id} className="flex items-center gap-2 px-2 py-1.5 rounded-xl" style={{ background: p.handRaised ? "#FFF4D6" : "#F8F6EE" }}>
+                  <span className="text-xl">{p.avatar}</span>
+                  <span className="text-sm font-semibold flex-1 truncate" style={{ color: COLORS.ink }}>
+                    {p.name}
+                  </span>
+                  {p.handRaised && <span className="jla-mascot-bounce text-sm">✋</span>}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {handRaised.length > 0 && (
+            <div className="rounded-2xl p-4" style={{ background: "#FFF4D6", border: `2px solid ${COLORS.gold}` }}>
+              <div className="text-xs font-extrabold mb-2" style={{ color: COLORS.ink }}>
+                ✋ HANDS UP
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {handRaised.map((p) => (
+                  <span key={p.id} className="text-xs font-bold px-2 py-1 rounded-full" style={{ background: "#fff", color: COLORS.ink }}>
+                    {p.avatar} {p.name}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="rounded-2xl p-4" style={{ background: COLORS.ink }}>
+            <div className="text-xs font-extrabold mb-1" style={{ color: COLORS.gold }}>
+              JOIN CODE
+            </div>
+            <div className="text-3xl font-black tracking-widest" style={{ color: COLORS.cream, fontFamily: "Fraunces, serif" }}>
+              {code}
+            </div>
+            <button
+              onClick={async () => {
+                const ok = await copyToClipboard(pupilJoinLink(code));
+                setLinkCopied(ok);
+                setTimeout(() => setLinkCopied(false), 2000);
+              }}
+              className="mt-3 w-full text-xs font-bold px-3 py-2 rounded-full"
+              style={{ background: COLORS.gold, color: COLORS.ink }}
+            >
+              {linkCopied ? "✓ Link copied" : "🔗 Copy pupil join link"}
+            </button>
+            {meta.meetLink && (
+              <div className="mt-2 text-xs break-all" style={{ color: "#9AA6D0" }}>
+                🎥 Call link attached
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ================= PUPIL LOGIN ================= */
+
+function PupilLogin({ onBack, onJoin, initialCode = "" }) {
+  const [name, setName] = useState("");
+  const [avatar, setAvatar] = useState(AVATARS[0]);
+  const [code, setCode] = useState(initialCode);
+  const [err, setErr] = useState("");
+  const [checking, setChecking] = useState(false);
+
+  const submit = async (e) => {
+    if (!name.trim()) return setErr("What's your name?");
+    if (code.trim().length !== 4) return setErr("Class codes are 4 digits.");
+    setChecking(true);
+    setErr("");
+    const meta = await safeGet(`class:${code.trim()}:meta`, true);
+    setChecking(false);
+    if (!meta) return setErr("Hmm, we can't find that class. Check the code with your teacher.");
+    const pupilId = uid();
+    const pupil = { id: pupilId, name: name.trim(), avatar, handRaised: false, joinedAt: Date.now() };
+    await safeSet(`class:${code.trim()}:pupil:${pupilId}`, JSON.stringify(pupil), true);
+    onJoin({ code: code.trim(), pupilId, name: name.trim(), avatar });
+  };
+  const onKey = (e) => {
+    if (e.key === "Enter") submit();
+  };
+
+  return (
+    <div className="min-h-screen flex items-center justify-center px-6 py-10 relative overflow-y-auto" style={{ background: `linear-gradient(160deg, ${COLORS.sky}, ${COLORS.inkDeep})` }}>
+      <FloatingShapes variant="sky" />
+      <div className="relative z-10 w-full max-w-sm">
+        <button onClick={onBack} className="text-sm mb-4 font-semibold" style={{ color: "#fff" }}>
+          ← Back
+        </button>
+        <div className="rounded-3xl p-7" style={{ background: "#fff" }}>
+          <div className="text-center">
+            <Mascot size={44} mood="excited" />
+            <h2 className="mt-2 text-xl font-extrabold" style={{ color: COLORS.ink, fontFamily: "Fraunces, serif" }}>
+              Join your class!
+            </h2>
+          </div>
+          <div className="mt-4 space-y-3">
+            <div>
+              <label className="text-xs font-bold" style={{ color: COLORS.ink }}>
+                Your name
+              </label>
+              <input
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                onKeyDown={onKey}
+                className="mt-1 w-full rounded-xl border px-3 py-2 outline-none"
+                style={{ borderColor: "#DCE6F5" }}
+                placeholder="e.g. Tobi"
+              />
+            </div>
+            <div>
+              <label className="text-xs font-bold" style={{ color: COLORS.ink }}>
+                Pick your avatar
+              </label>
+              <div className="mt-1 grid grid-cols-6 gap-1.5">
+                {AVATARS.map((a) => (
+                  <button
+                    type="button"
+                    key={a}
+                    onClick={() => setAvatar(a)}
+                    className="text-2xl rounded-lg py-1 transition-transform"
+                    style={{ background: avatar === a ? "#EAF3FF" : "transparent", border: avatar === a ? `2px solid ${COLORS.sky}` : "2px solid transparent", transform: avatar === a ? "scale(1.1)" : "scale(1)" }}
+                  >
+                    {a}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div>
+              <label className="text-xs font-bold" style={{ color: COLORS.ink }}>
+                Class code
+              </label>
+              <input
+                value={code}
+                onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 4))}
+                onKeyDown={onKey}
+                className="mt-1 w-full rounded-xl border px-3 py-2 outline-none text-center text-2xl tracking-widest font-black"
+                style={{ borderColor: "#DCE6F5", color: COLORS.ink }}
+                placeholder="0000"
+                inputMode="numeric"
+              />
+            </div>
+            {err && <div className="text-sm font-semibold" style={{ color: COLORS.coral }}>{err}</div>}
+            <button
+              type="button"
+              onClick={submit}
+              disabled={checking}
+              className="w-full rounded-xl py-2.5 font-extrabold mt-2"
+              style={{ background: COLORS.sky, color: "#fff" }}
+            >
+              {checking ? "Checking…" : "Join class 🎉"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ================= PUPIL LIVE ================= */
+
+function PupilLive({ session, onLeave }) {
+  const { code, pupilId, avatar, name } = session;
+  const [meta, setMeta] = useState(null);
+  const [board, setBoard] = useState(null);
+  const [handRaised, setHandRaised] = useState(false);
+  const [pop, setPop] = useState([]);
+  const [currentSlideImg, setCurrentSlideImg] = useState(null);
+  const slideImgCache = useRef(new Map());
+
+  const refresh = useCallback(async () => {
+    const m = await safeGet(`class:${code}:meta`, true);
+    if (m) setMeta(JSON.parse(m));
+    const b = await safeGet(`class:${code}:board`, true);
+    if (b) setBoard(JSON.parse(b));
+  }, [code]);
+
+  useEffect(() => {
+    refresh();
+    const t = setInterval(refresh, 2000);
+    return () => clearInterval(t);
+  }, [refresh]);
+
+  useEffect(() => {
+    const slide = board?.slides?.[board?.slideIndex];
+    if (!slide) return;
+    if (!slide.hasImage) {
+      setCurrentSlideImg(null);
+      return;
+    }
+    if (slideImgCache.current.has(slide.id)) {
+      setCurrentSlideImg(slideImgCache.current.get(slide.id));
+      return;
+    }
+    let cancelled = false;
+    safeGet(`class:${code}:slideimg:${slide.id}`, true).then((val) => {
+      if (cancelled || !val) return;
+      slideImgCache.current.set(slide.id, val);
+      setCurrentSlideImg(val);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [code, board?.slideIndex, board?.slides]);
+
+  const toggleHand = async () => {
+    const next = !handRaised;
+    setHandRaised(next);
+    await safeSet(`class:${code}:pupil:${pupilId}`, JSON.stringify({ id: pupilId, name, avatar, handRaised: next, joinedAt: Date.now() }), true);
+  };
+
+  const sendReaction = async (emoji) => {
+    const rid = uid();
+    const popId = uid();
+    setPop((prev) => [...prev, { id: popId, emoji, seed: Math.random() * 100 }]);
+    setTimeout(() => setPop((prev) => prev.filter((p) => p.id !== popId)), 1600);
+    await safeSet(`class:${code}:reaction:${rid}`, JSON.stringify({ emoji, ts: Date.now(), from: name, seed: Math.random() * 100 }), true);
+  };
+
+  if (!meta) {
+    return (
+      <div className="min-h-screen flex items-center justify-center" style={{ background: COLORS.sky }}>
+        <div className="text-white font-bold">Connecting…</div>
+      </div>
+    );
+  }
+
+  if (meta.status === "ended") {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center px-6 text-center" style={{ background: `linear-gradient(160deg, ${COLORS.ink}, #17285C)` }}>
+        <Mascot size={64} />
+        <h2 className="mt-4 text-2xl font-extrabold" style={{ color: COLORS.cream, fontFamily: "Fraunces, serif" }}>
+          Great job today, {name}! 🎉
+        </h2>
+        <p className="mt-2" style={{ color: "#C9D2EE" }}>
+          Class has ended. See you next time!
+        </p>
+        <button onClick={onLeave} className="mt-6 px-5 py-2.5 rounded-full font-bold" style={{ background: COLORS.gold, color: COLORS.ink }}>
+          Leave
+        </button>
+      </div>
+    );
+  }
+
+  if (meta.status === "waiting") {
+    return (
+      <div className="min-h-screen relative overflow-hidden flex flex-col items-center justify-center px-6 text-center" style={{ background: `linear-gradient(160deg, ${COLORS.sky}, ${COLORS.inkDeep})` }}>
+        <FloatingShapes variant="sky" />
+        <div className="relative z-10">
+          <Mascot size={72} mood="excited" />
+          <h2 className="mt-4 text-2xl font-extrabold text-white" style={{ fontFamily: "Fraunces, serif" }}>
+            Hi {avatar} {name}!
+          </h2>
+          <p className="mt-2 text-white/90">
+            {meta.title} is about to start…
+          </p>
+          <div className="mt-6 inline-flex items-center gap-2 bg-white/15 rounded-full px-4 py-2 text-white text-sm font-semibold">
+            <span className="jla-pulse-dot" style={{ width: 8, height: 8, borderRadius: 9999, background: "#fff", display: "inline-block" }} />
+            Waiting for your teacher
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // LIVE
+  const subj = SUBJECTS.find((s) => s.id === meta.subject) || SUBJECTS[0];
+  const slide = board?.slides?.[board.slideIndex];
+
+  return (
+    <div className="min-h-screen flex flex-col" style={{ background: "#EDE9DC" }}>
+      <div className="flex items-center justify-between px-4 py-3" style={{ background: COLORS.ink }}>
+        <div className="flex items-center gap-2">
+          <span className="text-xl">{avatar}</span>
+          <div>
+            <div className="text-sm font-bold" style={{ color: COLORS.cream }}>
+              {meta.title}
+            </div>
+            <div className="text-xs" style={{ color: "#9AA6D0" }}>
+              {subj.emoji} {subj.label} · Live now
+            </div>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          {meta.meetLink && (
+            <a href={meta.meetLink} target="_blank" rel="noopener noreferrer" className="text-xs font-bold px-3 py-1.5 rounded-full" style={{ background: COLORS.grass, color: "#fff" }}>
+              🎥 Join call
+            </a>
+          )}
+          <button onClick={onLeave} className="text-xs font-semibold" style={{ color: "#9AA6D0" }}>
+            Leave
+          </button>
+        </div>
+      </div>
+
+      <div className="flex-1 p-4">
+        <div className="jla-board-frame relative mx-auto max-w-3xl rounded-2xl overflow-hidden" style={{ background: COLORS.paper, border: `1px solid ${COLORS.gold}`, boxShadow: "0 1px 0 " + COLORS.gold + " inset, 0 20px 50px rgba(15,31,74,0.12)", minHeight: 420 }}>
+          {(!board || board.mode === "slide") && slide && slide.fullBleed && (
+            <div key={slide.id} className="jla-slide-in h-full flex items-center justify-center p-2" style={{ background: "#111" }}>
+              {currentSlideImg ? (
+                <img src={currentSlideImg} alt="" className="max-h-full max-w-full object-contain rounded" />
+              ) : (
+                <div style={{ color: "#9A907A" }}>Loading slide…</div>
+              )}
+            </div>
+          )}
+          {(!board || board.mode === "slide") && slide && !slide.fullBleed && (
+            <div key={slide.id} className="jla-slide-in h-full p-8">
+              <h3 className="text-2xl font-extrabold" style={{ color: COLORS.ink, fontFamily: "Fraunces, serif" }}>
+                {slide.title}
+              </h3>
+              <p className="mt-4 text-lg leading-relaxed whitespace-pre-wrap" style={{ color: "#3B3626" }}>
+                {slide.body}
+              </p>
+              {currentSlideImg && <img src={currentSlideImg} alt="" className="mt-4 max-h-56 object-contain rounded-lg" />}
+            </div>
+          )}
+          {board?.mode === "draw" && (
+            <div className="h-full p-4 flex items-center justify-center">
+              {board.drawData ? (
+                <img src={board.drawData} alt="Whiteboard" className="max-h-[480px] rounded-lg" />
+              ) : (
+                <div style={{ color: "#9A907A" }}>Your teacher is drawing…</div>
+              )}
+            </div>
+          )}
+          {board?.mode === "worksheet" && (
+            <div className="h-full p-6 flex items-center justify-center">
+              {board.worksheetImage ? (
+                <img src={board.worksheetImage} alt="Worksheet" className="max-h-[480px] rounded-lg shadow" />
+              ) : (
+                <div style={{ color: "#9A907A" }}>No worksheet yet</div>
+              )}
+            </div>
+          )}
+
+          <div className="absolute inset-x-0 bottom-0 h-0 pointer-events-none">
+            {pop.map((p) => (
+              <span key={p.id} className="jla-float-up absolute text-3xl" style={{ left: `${p.seed % 90}%` }}>
+                {p.emoji}
+              </span>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* reaction bar */}
+      <div className="px-4 pb-5 pt-2 flex items-center justify-center gap-2 flex-wrap">
+        {REACTIONS.map((r) => (
+          <button key={r} onClick={() => sendReaction(r)} className="jla-react-btn text-2xl rounded-full w-12 h-12 flex items-center justify-center" style={{ background: "#fff", boxShadow: "0 3px 10px rgba(0,0,0,0.12)" }}>
+            {r}
+          </button>
+        ))}
+        <button
+          onClick={toggleHand}
+          className="text-2xl rounded-full w-12 h-12 flex items-center justify-center transition-all"
+          style={{ background: handRaised ? COLORS.gold : "#fff", boxShadow: "0 3px 10px rgba(0,0,0,0.12)" }}
+        >
+          ✋
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/* ================= ROOT APP ================= */
+
+function getUrlParams() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    return { role: params.get("role"), code: params.get("code") };
+  } catch {
+    return { role: null, code: null };
+  }
+}
+
+export default function App() {
+  const initial = getUrlParams();
+  const [view, setView] = useState(
+    initial.role === "teacher" ? "teacherLogin" : initial.role === "pupil" ? "pupilLogin" : "landing"
+  );
+  const [initialPupilCode] = useState(initial.code || "");
+  const [teacherName, setTeacherName] = useState("");
+  const [teacherRole, setTeacherRole] = useState("");
+  const [staffId, setStaffId] = useState("");
+  const [teacherCode, setTeacherCode] = useState("");
+  const [recentClasses, setRecentClasses] = useState([]);
+  const [pupilSession, setPupilSession] = useState(null);
+
+  const startClass = (code) => {
+    setTeacherCode(code);
+    setRecentClasses((prev) => [{ code, title: `Class ${code}` }, ...prev.filter((c) => c.code !== code)].slice(0, 5));
+    setView("teacherLive");
+  };
+
+  return (
+    <div style={{ fontFamily: "Inter, sans-serif" }}>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=Inter:wght@400;500;600;700;800&display=swap');
+
+        @keyframes jlaOrbDrift {
+          0% { transform: translate(0, 0) scale(1); }
+          50% { transform: translate(3%, -4%) scale(1.06); }
+          100% { transform: translate(0, 0) scale(1); }
+        }
+        .jla-orb { position: absolute; border-radius: 9999px; filter: blur(2px); animation: jlaOrbDrift ease-in-out infinite; }
+
+        @keyframes jlaMarkFloat {
+          0%, 100% { transform: translateY(0); }
+          50% { transform: translateY(-5px); }
+        }
+        .jla-mark-float { animation: jlaMarkFloat 4.5s ease-in-out infinite; }
+
+        @keyframes jlaMarkRing {
+          from { transform: rotate(0deg); }
+          to { transform: rotate(360deg); }
+        }
+        .jla-mark-ring { transform-origin: 50px 50px; animation: jlaMarkRing 40s linear infinite; }
+
+        @keyframes jlaBounce {
+          0%, 100% { transform: translateY(0); }
+          50% { transform: translateY(-4px); }
+        }
+        .jla-mascot-bounce { animation: jlaBounce 1.1s ease-in-out infinite; display: inline-block; }
+
+        @keyframes jlaPulse {
+          0%, 100% { opacity: 1; }
+          50% { opacity: 0.55; }
+        }
+        .jla-pulse-dot { animation: jlaPulse 1.6s ease-in-out infinite; }
+
+        .jla-door { cursor: pointer; }
+        .jla-door:hover { transform: translateY(-3px); }
+
+        @keyframes jlaSlideIn {
+          from { opacity: 0; transform: scale(0.985); }
+          to { opacity: 1; transform: scale(1); }
+        }
+        .jla-slide-in { animation: jlaSlideIn 0.45s cubic-bezier(0.22, 1, 0.36, 1); }
+
+        @keyframes jlaFloatUp {
+          0% { transform: translateY(0) scale(0.85); opacity: 1; }
+          100% { transform: translateY(-200px) scale(1.05); opacity: 0; }
+        }
+        .jla-float-up { animation: jlaFloatUp 1.7s ease-out forwards; bottom: 10px; }
+
+        .jla-react-btn { transition: transform 0.15s ease; }
+        .jla-react-btn:active { transform: scale(1.2); }
+
+        @media (prefers-reduced-motion: reduce) {
+          .jla-orb, .jla-mark-float, .jla-mark-ring, .jla-mascot-bounce, .jla-pulse-dot, .jla-slide-in, .jla-float-up { animation: none !important; }
+        }
+      `}</style>
+
+      {view === "landing" && (
+        <Landing
+          onPick={(role) => setView(role === "teacher" ? "teacherLogin" : "pupilLogin")}
+        />
+      )}
+
+      {view === "teacherLogin" && (
+        <TeacherLogin
+          onBack={() => setView("landing")}
+          onLogin={(staff) => {
+            setTeacherName(staff.name);
+            setTeacherRole(staff.role);
+            setStaffId(staff.staffId);
+            setView("teacherDashboard");
+          }}
+        />
+      )}
+
+      {view === "teacherDashboard" && (
+        <TeacherDashboard
+          teacherName={teacherName}
+          teacherRole={teacherRole}
+          staffId={staffId}
+          onStart={startClass}
+          onResume={(code) => { setTeacherCode(code); setView("teacherLive"); }}
+          recent={recentClasses}
+          onLogout={() => { setTeacherName(""); setTeacherRole(""); setStaffId(""); setView("landing"); }}
+        />
+      )}
+
+      {view === "teacherLive" && (
+        <TeacherLive code={teacherCode} onExit={() => setView("teacherDashboard")} />
+      )}
+
+      {view === "pupilLogin" && (
+        <PupilLogin initialCode={initialPupilCode} onBack={() => setView("landing")} onJoin={(session) => { setPupilSession(session); setView("pupilLive"); }} />
+      )}
+
+      {view === "pupilLive" && pupilSession && (
+        <PupilLive session={pupilSession} onLeave={() => { setPupilSession(null); setView("landing"); }} />
+      )}
+    </div>
+  );
+}
