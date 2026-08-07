@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { safeGet, safeSet, safeSetRetry, safeDelete, safeList } from "./lib/storage.js";
+import { WelcomeScreen, FarewellScreen } from "./Welcome.jsx";
+import { TeacherClasswork, PupilClasswork } from "./Classwork.jsx";
 
 /* ============================================================
    JLA LIVE CLASSROOM
@@ -644,7 +646,7 @@ function TeacherDashboard({ teacherName, teacherRole, staffId, onStart, onResume
       status: "waiting",
       createdAt: Date.now(),
     };
-    const board = { mode: "slide", slideIndex: 0, slides: [{ id: uid(), title: t, body: "" }], drawData: null, worksheetImage: null };
+    const board = { mode: "slide", slideIndex: 0, slides: [{ id: uid(), title: t, body: "" }], drawData: null, worksheetImage: null, textContent: "" };
 
     const metaOk = await safeSet(`class:${code}:meta`, JSON.stringify(meta), true);
     const boardOk = await safeSet(`class:${code}:board`, JSON.stringify(board), true);
@@ -998,6 +1000,10 @@ function TeacherLive({ code, onExit }) {
   const canvasRef = useRef(null);
   const drawing = useRef(false);
   const [brushColor, setBrushColor] = useState(COLORS.ink);
+  const textEditorRef = useRef(null);
+  const textSyncTimer = useRef(null);
+  const [textFontSize, setTextFontSize] = useState(3); // execCommand fontSize scale 1-7
+  const [showClasswork, setShowClasswork] = useState(false);
   const [currentSlideImg, setCurrentSlideImg] = useState(null);
   const slideImgCache = useRef(new Map());
   const [importing, setImporting] = useState(false);
@@ -1278,6 +1284,41 @@ function TeacherLive({ code, onExit }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [board?.mode]);
 
+  // load saved text content into the editor only when switching INTO text mode
+  // (not on every poll, so the teacher's cursor isn't disrupted while typing)
+  useEffect(() => {
+    if (board?.mode === "text" && textEditorRef.current) {
+      textEditorRef.current.innerHTML = board.textContent || "";
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [board?.mode]);
+
+  const syncTextContent = () => {
+    if (textSyncTimer.current) clearTimeout(textSyncTimer.current);
+    textSyncTimer.current = setTimeout(() => {
+      if (textEditorRef.current) {
+        saveBoard({ ...board, textContent: textEditorRef.current.innerHTML });
+      }
+    }, 700);
+  };
+
+  const applyTextFormat = (command, value = null) => {
+    textEditorRef.current?.focus();
+    document.execCommand(command, false, value);
+    syncTextContent();
+  };
+
+  const bumpFontSize = (dir) => {
+    const next = Math.max(1, Math.min(7, textFontSize + dir));
+    setTextFontSize(next);
+    applyTextFormat("fontSize", String(next));
+  };
+
+  const clearTextBoard = () => {
+    if (textEditorRef.current) textEditorRef.current.innerHTML = "";
+    saveBoard({ ...board, textContent: "" });
+  };
+
   const handRaised = pupils.filter((p) => p.handRaised);
   const prevHandCount = useRef(0);
   useEffect(() => {
@@ -1355,6 +1396,13 @@ function TeacherLive({ code, onExit }) {
           >
             {linkCopied ? "✓ Link copied" : "🔗 Copy pupil link"}
           </button>
+          <button
+            onClick={() => setShowClasswork(true)}
+            className="px-3 py-1.5 rounded-full text-sm font-bold"
+            style={{ background: "#0000002a", color: COLORS.cream }}
+          >
+            📋 Classwork
+          </button>
           <div
             className="px-3 py-1.5 rounded-full text-sm font-bold flex items-center gap-1.5"
             style={{ background: "#0000002a", color: COLORS.cream }}
@@ -1394,6 +1442,7 @@ function TeacherLive({ code, onExit }) {
               { id: "slide", label: "📝 Slide" },
               { id: "draw", label: "✏️ Whiteboard" },
               { id: "worksheet", label: "📄 Worksheet" },
+              { id: "text", label: "🖋️ Text" },
             ].map((m) => (
               <button
                 key={m.id}
@@ -1534,6 +1583,51 @@ function TeacherLive({ code, onExit }) {
               </div>
             )}
 
+            {board.mode === "text" && (
+              <div className="h-full flex flex-col p-4">
+                <div className="flex items-center gap-1.5 flex-wrap mb-2 pb-2 border-b" style={{ borderColor: "#EEE8D6" }}>
+                  <button onMouseDown={(e) => e.preventDefault()} onClick={() => applyTextFormat("bold")} className="w-8 h-8 rounded-lg font-black text-sm" style={{ background: "#F1EEE3", color: COLORS.ink }}>
+                    B
+                  </button>
+                  <button onMouseDown={(e) => e.preventDefault()} onClick={() => applyTextFormat("italic")} className="w-8 h-8 rounded-lg italic text-sm" style={{ background: "#F1EEE3", color: COLORS.ink }}>
+                    I
+                  </button>
+                  <button onMouseDown={(e) => e.preventDefault()} onClick={() => applyTextFormat("underline")} className="w-8 h-8 rounded-lg underline text-sm" style={{ background: "#F1EEE3", color: COLORS.ink }}>
+                    U
+                  </button>
+                  <span className="w-px h-6 mx-1" style={{ background: "#DDD5BC" }} />
+                  <button onMouseDown={(e) => e.preventDefault()} onClick={() => bumpFontSize(-1)} className="w-8 h-8 rounded-lg font-bold text-xs" style={{ background: "#F1EEE3", color: COLORS.ink }}>
+                    A−
+                  </button>
+                  <button onMouseDown={(e) => e.preventDefault()} onClick={() => bumpFontSize(1)} className="w-8 h-8 rounded-lg font-bold text-base" style={{ background: "#F1EEE3", color: COLORS.ink }}>
+                    A+
+                  </button>
+                  <span className="w-px h-6 mx-1" style={{ background: "#DDD5BC" }} />
+                  {[COLORS.ink, COLORS.coral, COLORS.sky, COLORS.grass, COLORS.gold].map((c) => (
+                    <button
+                      key={c}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => applyTextFormat("foreColor", c)}
+                      className="w-7 h-7 rounded-full border-2"
+                      style={{ background: c, borderColor: "transparent" }}
+                    />
+                  ))}
+                  <button onMouseDown={(e) => e.preventDefault()} onClick={clearTextBoard} className="ml-auto text-xs font-bold px-3 py-1.5 rounded-full" style={{ background: "#F1EEE3", color: COLORS.coral }}>
+                    Clear
+                  </button>
+                </div>
+                <div
+                  ref={textEditorRef}
+                  contentEditable
+                  suppressContentEditableWarning
+                  onInput={syncTextContent}
+                  className="flex-1 outline-none text-lg leading-relaxed overflow-y-auto"
+                  style={{ color: "#3B3626" }}
+                  data-placeholder="Start typing — your pupils will see this live…"
+                />
+              </div>
+            )}
+
             {/* reactions overlay */}
             <div className="absolute inset-x-0 bottom-0 h-0 pointer-events-none">
               {reactions.map((r) => (
@@ -1627,6 +1721,7 @@ function TeacherLive({ code, onExit }) {
           </div>
         </div>
       </div>
+      {showClasswork && <TeacherClasswork code={code} onClose={() => setShowClasswork(false)} colors={COLORS} />}
     </div>
   );
 }
@@ -1743,6 +1838,7 @@ function PupilLive({ session, onLeave }) {
   const [handRaised, setHandRaised] = useState(false);
   const [pop, setPop] = useState([]);
   const [currentSlideImg, setCurrentSlideImg] = useState(null);
+  const [showClasswork, setShowClasswork] = useState(false);
   const slideImgCache = useRef(new Map());
 
   const refresh = useCallback(async () => {
@@ -1812,9 +1908,15 @@ function PupilLive({ session, onLeave }) {
         <p className="mt-2" style={{ color: "#C9D2EE" }}>
           Class has ended. See you next time!
         </p>
-        <button onClick={onLeave} className="mt-6 px-5 py-2.5 rounded-full font-bold" style={{ background: COLORS.gold, color: COLORS.ink }}>
-          Leave
-        </button>
+        <div className="mt-6 flex items-center gap-3">
+          <button onClick={() => setShowClasswork(true)} className="px-5 py-2.5 rounded-full font-bold" style={{ background: "#0000002a", color: COLORS.cream }}>
+            📋 Classwork
+          </button>
+          <button onClick={onLeave} className="px-5 py-2.5 rounded-full font-bold" style={{ background: COLORS.gold, color: COLORS.ink }}>
+            Leave
+          </button>
+        </div>
+        {showClasswork && <PupilClasswork code={code} pupilId={pupilId} pupilName={name} avatar={avatar} onClose={() => setShowClasswork(false)} colors={COLORS} />}
       </div>
     );
   }
@@ -1864,6 +1966,9 @@ function PupilLive({ session, onLeave }) {
               🎥 Join call
             </a>
           )}
+          <button onClick={() => setShowClasswork(true)} className="text-xs font-bold px-3 py-1.5 rounded-full" style={{ background: COLORS.gold, color: COLORS.ink }}>
+            📋 Classwork
+          </button>
           <button onClick={onLeave} className="text-xs font-semibold" style={{ color: "#9AA6D0" }}>
             Leave
           </button>
@@ -1911,6 +2016,16 @@ function PupilLive({ session, onLeave }) {
             </div>
           )}
 
+          {board?.mode === "text" && (
+            <div className="h-full p-8 overflow-y-auto">
+              {board.textContent ? (
+                <div className="text-lg leading-relaxed" style={{ color: "#3B3626" }} dangerouslySetInnerHTML={{ __html: board.textContent }} />
+              ) : (
+                <div style={{ color: "#9A907A" }}>Your teacher hasn't written anything yet…</div>
+              )}
+            </div>
+          )}
+
           <div className="absolute inset-x-0 bottom-0 h-0 pointer-events-none">
             {pop.map((p) => (
               <span key={p.id} className="jla-float-up absolute text-3xl" style={{ left: `${p.seed % 90}%` }}>
@@ -1936,6 +2051,7 @@ function PupilLive({ session, onLeave }) {
           ✋
         </button>
       </div>
+      {showClasswork && <PupilClasswork code={code} pupilId={pupilId} pupilName={name} avatar={avatar} onClose={() => setShowClasswork(false)} colors={COLORS} />}
     </div>
   );
 }
@@ -1953,9 +2069,8 @@ function getUrlParams() {
 
 export default function App() {
   const initial = getUrlParams();
-  const [view, setView] = useState(
-    initial.role === "teacher" ? "teacherLogin" : initial.role === "pupil" ? "pupilLogin" : "landing"
-  );
+  const intendedView = initial.role === "teacher" ? "teacherLogin" : initial.role === "pupil" ? "pupilLogin" : "landing";
+  const [view, setView] = useState("welcome");
   const [initialPupilCode] = useState(initial.code || "");
   const [teacherName, setTeacherName] = useState("");
   const [teacherRole, setTeacherRole] = useState("");
@@ -1969,6 +2084,13 @@ export default function App() {
     setRecentClasses((prev) => [{ code, title: `Class ${code}` }, ...prev.filter((c) => c.code !== code)].slice(0, 5));
     setView("teacherLive");
   };
+
+  if (view === "welcome") {
+    return <WelcomeScreen colors={COLORS} onDone={() => setView(intendedView)} />;
+  }
+  if (view === "farewell") {
+    return <FarewellScreen colors={COLORS} onDone={() => setView("landing")} />;
+  }
 
   return (
     <div style={{ fontFamily: "Inter, sans-serif" }}>
@@ -2055,7 +2177,7 @@ export default function App() {
           onStart={startClass}
           onResume={(code) => { setTeacherCode(code); setView("teacherLive"); }}
           recent={recentClasses}
-          onLogout={() => { setTeacherName(""); setTeacherRole(""); setStaffId(""); setView("landing"); }}
+          onLogout={() => { setTeacherName(""); setTeacherRole(""); setStaffId(""); setView("farewell"); }}
         />
       )}
 
@@ -2068,7 +2190,7 @@ export default function App() {
       )}
 
       {view === "pupilLive" && pupilSession && (
-        <PupilLive session={pupilSession} onLeave={() => { setPupilSession(null); setView("landing"); }} />
+        <PupilLive session={pupilSession} onLeave={() => { setPupilSession(null); setView("farewell"); }} />
       )}
     </div>
   );
