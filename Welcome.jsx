@@ -1,4 +1,5 @@
 import React, { useEffect } from "react";
+import { LOGO_ICON } from "./logo.js";
 
 function getGreeting() {
   const h = new Date().getHours();
@@ -42,14 +43,22 @@ function MiniOrbs({ gold }) {
 
 function Monogram({ gold, size = 52 }) {
   return (
-    <div style={{ width: size, height: size, margin: "0 auto", animation: "jlaMarkFloat 4.5s ease-in-out infinite" }}>
-      <svg viewBox="0 0 100 100" width={size} height={size}>
-        <circle cx="50" cy="50" r="46" fill="none" stroke={gold} strokeWidth="1.5" opacity="0.55" />
-        <circle cx="50" cy="50" r="38" fill="none" stroke={gold} strokeWidth="1" opacity="0.35" strokeDasharray="4 7" style={{ transformOrigin: "50px 50px", animation: "jlaMarkRing 40s linear infinite" }} />
-        <text x="50" y="58" textAnchor="middle" fontFamily="Fraunces, serif" fontWeight="700" fontSize="28" fill={gold}>
-          JLA
-        </text>
-      </svg>
+    <div
+      style={{
+        width: size,
+        height: size,
+        margin: "0 auto",
+        borderRadius: 9999,
+        background: "#FFFCF6",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: size * 0.16,
+        boxShadow: "0 6px 16px rgba(0,0,0,0.18)",
+        animation: "jlaMarkFloat 4.5s ease-in-out infinite",
+      }}
+    >
+      <img src={LOGO_ICON} alt="" style={{ width: "100%", height: "100%", objectFit: "contain" }} />
     </div>
   );
 }

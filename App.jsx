@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from "react";
 import { safeGet, safeSet, safeSetRetry, safeDelete, safeList } from "./lib/storage.js";
 import { WelcomeScreen, FarewellScreen } from "./Welcome.jsx";
 import { TeacherClasswork, PupilClasswork } from "./Classwork.jsx";
+import { LOGO_ICON } from "./logo.js";
 
 /* ============================================================
    JLA LIVE CLASSROOM
@@ -309,17 +310,23 @@ function FloatingShapes({ variant = "gold" }) {
 }
 
 function Mascot({ size = 56 }) {
-  // Refined animated monogram mark — replaces the earlier cartoon mascot
-  const d = size;
   return (
-    <div className="jla-mark-float" style={{ width: d, height: d }} aria-hidden>
-      <svg viewBox="0 0 100 100" width={d} height={d}>
-        <circle cx="50" cy="50" r="46" fill="none" stroke={COLORS.gold} strokeWidth="1.5" opacity="0.55" />
-        <circle className="jla-mark-ring" cx="50" cy="50" r="38" fill="none" stroke={COLORS.gold} strokeWidth="1" opacity="0.35" strokeDasharray="4 7" />
-        <text x="50" y="58" textAnchor="middle" fontFamily="Fraunces, serif" fontWeight="700" fontSize="28" fill={COLORS.gold}>
-          JLA
-        </text>
-      </svg>
+    <div
+      className="jla-mark-float"
+      style={{
+        width: size,
+        height: size,
+        borderRadius: 9999,
+        background: COLORS.cream,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: size * 0.16,
+        boxShadow: "0 6px 16px rgba(0,0,0,0.18)",
+      }}
+      aria-hidden
+    >
+      <img src={LOGO_ICON} alt="" style={{ width: "100%", height: "100%", objectFit: "contain" }} />
     </div>
   );
 }
@@ -328,16 +335,15 @@ function Logo({ dark }) {
   return (
     <div className="flex items-center gap-2">
       <div
-        className="flex items-center justify-center rounded-xl font-black"
+        className="flex items-center justify-center rounded-xl"
         style={{
-          width: 34,
-          height: 34,
-          background: COLORS.gold,
-          color: COLORS.ink,
-          fontFamily: "Fraunces, serif",
+          width: 36,
+          height: 36,
+          background: COLORS.cream,
+          padding: 5,
         }}
       >
-        JLA
+        <img src={LOGO_ICON} alt="JLA" style={{ width: "100%", height: "100%", objectFit: "contain" }} />
       </div>
       <div style={{ lineHeight: 1.05 }}>
         <div
@@ -1010,6 +1016,7 @@ function TeacherLive({ code, onExit }) {
   const [importProgress, setImportProgress] = useState("");
   const [importErr, setImportErr] = useState("");
   const [linkCopied, setLinkCopied] = useState(false);
+  const [showImportMenu, setShowImportMenu] = useState(false);
   const pptxInputRef = useRef(null);
   const slideImagesInputRef = useRef(null);
 
@@ -1437,55 +1444,72 @@ function TeacherLive({ code, onExit }) {
       <div className="flex-1 grid lg:grid-cols-[1fr_300px] gap-4 p-4">
         {/* board area */}
         <div className="rounded-2xl overflow-hidden flex flex-col" style={{ background: "#fff", boxShadow: "0 4px 24px rgba(18,34,79,0.10)" }}>
-          <div className="flex items-center gap-2 px-4 py-2 border-b flex-wrap" style={{ borderColor: "#EEE8D6" }}>
-            {[
-              { id: "slide", label: "📝 Slide" },
-              { id: "draw", label: "✏️ Whiteboard" },
-              { id: "worksheet", label: "📄 Worksheet" },
-              { id: "text", label: "🖋️ Text" },
-            ].map((m) => (
+          <div className="flex items-center justify-between gap-2 px-4 py-2 border-b flex-wrap" style={{ borderColor: "#EEE8D6" }}>
+            <div className="flex items-center gap-2 flex-wrap">
+              {[
+                { id: "slide", label: "📝 Slide" },
+                { id: "draw", label: "✏️ Whiteboard" },
+                { id: "worksheet", label: "📄 Worksheet" },
+                { id: "text", label: "🖋️ Text" },
+              ].map((m) => (
+                <button
+                  key={m.id}
+                  onClick={() => setMode(m.id)}
+                  className="px-3 py-1.5 rounded-full text-xs font-bold"
+                  style={{
+                    background: board.mode === m.id ? COLORS.ink : "#F1EEE3",
+                    color: board.mode === m.id ? COLORS.gold : "#6B6250",
+                  }}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="relative">
               <button
-                key={m.id}
-                onClick={() => setMode(m.id)}
-                className="px-3 py-1.5 rounded-full text-xs font-bold"
-                style={{
-                  background: board.mode === m.id ? COLORS.ink : "#F1EEE3",
-                  color: board.mode === m.id ? COLORS.gold : "#6B6250",
-                }}
+                onClick={() => setShowImportMenu((v) => !v)}
+                disabled={importing}
+                className="px-3 py-1.5 rounded-full text-xs font-bold disabled:opacity-60 flex items-center gap-1"
+                style={{ background: COLORS.gold, color: COLORS.ink }}
               >
-                {m.label}
+                {importing ? importProgress || "Importing…" : "⬆ Import"} {!importing && <span style={{ fontSize: 9 }}>{showImportMenu ? "▲" : "▼"}</span>}
               </button>
-            ))}
-            <span className="w-px h-5 mx-1" style={{ background: "#DDD5BC" }} />
-            <button
-              onClick={() => slideImagesInputRef.current?.click()}
-              disabled={importing}
-              className="px-3 py-1.5 rounded-full text-xs font-bold disabled:opacity-60"
-              style={{ background: COLORS.ink, color: COLORS.gold }}
-              title="Exact visual match — upload images of each slide (e.g. exported from PowerPoint)"
-            >
-              {importing ? importProgress || "Importing…" : "🖼️ Import slide images (exact match)"}
-            </button>
-            <input ref={slideImagesInputRef} type="file" accept="image/*" multiple className="hidden" onChange={importSlideImages} />
-            <button
-              onClick={() => pptxInputRef.current?.click()}
-              disabled={importing}
-              className="px-3 py-1.5 rounded-full text-xs font-bold disabled:opacity-60"
-              style={{ background: COLORS.gold, color: COLORS.ink }}
-              title="Quick text import — pulls titles, text and one image per slide, editable afterward"
-            >
-              {importing ? importProgress || "Importing…" : "📤 Import PowerPoint (text)"}
-            </button>
-            <input ref={pptxInputRef} type="file" accept=".pptx" className="hidden" onChange={importPptx} />
+              {showImportMenu && !importing && (
+                <div
+                  className="absolute right-0 mt-1 w-64 rounded-xl overflow-hidden z-20"
+                  style={{ background: "#fff", boxShadow: "0 8px 30px rgba(15,31,74,0.18)", border: "1px solid #EEE8D6" }}
+                >
+                  <button
+                    onClick={() => { setShowImportMenu(false); slideImagesInputRef.current?.click(); }}
+                    className="w-full text-left px-4 py-3 text-xs font-bold hover:bg-gray-50"
+                    style={{ color: COLORS.ink }}
+                  >
+                    🖼️ Import slide images
+                    <div className="font-normal mt-0.5" style={{ color: "#9A907A" }}>
+                      Exact visual match — upload images of each slide
+                    </div>
+                  </button>
+                  <div className="h-px" style={{ background: "#EEE8D6" }} />
+                  <button
+                    onClick={() => { setShowImportMenu(false); pptxInputRef.current?.click(); }}
+                    className="w-full text-left px-4 py-3 text-xs font-bold hover:bg-gray-50"
+                    style={{ color: COLORS.ink }}
+                  >
+                    📤 Import PowerPoint
+                    <div className="font-normal mt-0.5" style={{ color: "#9A907A" }}>
+                      Quick text import — titles, text, one image per slide
+                    </div>
+                  </button>
+                </div>
+              )}
+              <input ref={slideImagesInputRef} type="file" accept="image/*" multiple className="hidden" onChange={importSlideImages} />
+              <input ref={pptxInputRef} type="file" accept=".pptx" className="hidden" onChange={importPptx} />
+            </div>
           </div>
           {importErr && (
             <div className="px-4 py-2 text-xs font-semibold" style={{ background: "#FFECEA", color: COLORS.coral }}>
               {importErr}
-            </div>
-          )}
-          {!importing && (
-            <div className="px-4 pt-1 text-[11px]" style={{ color: "#9A907A" }}>
-              For a pixel-perfect match to your PowerPoint, export it as images first (PowerPoint: File → Export → Change File Type → PNG → "Every Slide") then use "Import slide images."
             </div>
           )}
 
@@ -1761,7 +1785,7 @@ function PupilLogin({ onBack, onJoin, initialCode = "" }) {
         </button>
         <div className="rounded-3xl p-7" style={{ background: "#fff" }}>
           <div className="text-center">
-            <Mascot size={44} mood="excited" />
+            <Mascot size={44} />
             <h2 className="mt-2 text-xl font-extrabold" style={{ color: COLORS.ink, fontFamily: "Fraunces, serif" }}>
               Join your class!
             </h2>
@@ -1926,7 +1950,7 @@ function PupilLive({ session, onLeave }) {
       <div className="min-h-screen relative overflow-hidden flex flex-col items-center justify-center px-6 text-center" style={{ background: `linear-gradient(160deg, ${COLORS.sky}, ${COLORS.inkDeep})` }}>
         <FloatingShapes variant="sky" />
         <div className="relative z-10">
-          <Mascot size={72} mood="excited" />
+          <Mascot size={72} />
           <h2 className="mt-4 text-2xl font-extrabold text-white" style={{ fontFamily: "Fraunces, serif" }}>
             Hi {avatar} {name}!
           </h2>
