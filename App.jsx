@@ -360,6 +360,51 @@ function Logo({ dark }) {
   );
 }
 
+const VALUE_ICONS = {
+  learn: (
+    <path d="M4 6c2-1 5-1 8 1 3-2 6-2 8-1v12c-2-1-5-1-8 1-3-2-6-2-8-1V6z" />
+  ),
+  grow: (
+    <path d="M12 21V10m0 0c0-4 3-7 7-7 0 4-3 7-7 7zm0 0C12 6 9 3 5 3c0 4 3 7 7 7z" />
+  ),
+  thrive: (
+    <path d="M12 2l1.8 5.6L19 9l-5.2 1.4L12 16l-1.8-5.6L5 9l5.2-1.4L12 2z" />
+  ),
+  excel: (
+    <path d="M12 2l2.4 4.9 5.4.8-3.9 3.8.9 5.4L12 14.4 7.2 16.9l.9-5.4L4.2 7.7l5.4-.8L12 2z" />
+  ),
+};
+
+function ValuesStrip() {
+  const items = [
+    { key: "learn", label: "LEARN" },
+    { key: "grow", label: "GROW" },
+    { key: "thrive", label: "THRIVE" },
+    { key: "excel", label: "EXCEL" },
+  ];
+  return (
+    <div className="flex items-start justify-center gap-8 sm:gap-14">
+      {items.map((item, i) => (
+        <div
+          key={item.key}
+          className="jla-value-in flex flex-col items-center gap-2"
+          style={{ animationDelay: `${0.15 + i * 0.12}s` }}
+        >
+          <div
+            className="flex items-center justify-center rounded-full"
+            style={{ width: 44, height: 44, border: `1px solid rgba(201,162,39,0.45)`, background: "rgba(201,162,39,0.08)" }}
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke={COLORS.gold} strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+              {VALUE_ICONS[item.key]}
+            </svg>
+          </div>
+          <div style={{ color: "#C9D2EE", fontSize: 11, letterSpacing: 2, fontWeight: 700 }}>{item.label}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /* ================= LANDING ================= */
 
 function Landing({ onPick }) {
@@ -380,6 +425,10 @@ function Landing({ onPick }) {
         <p className="mt-3 text-base" style={{ color: "#AEB9DC" }}>
           Choose how you're joining today.
         </p>
+      </div>
+
+      <div className="relative z-10 mb-12">
+        <ValuesStrip />
       </div>
 
       <div className="relative z-10 grid md:grid-cols-2 gap-5 w-full max-w-3xl">
@@ -2161,6 +2210,12 @@ export default function App() {
         }
         .jla-slide-in { animation: jlaSlideIn 0.45s cubic-bezier(0.22, 1, 0.36, 1); }
 
+        @keyframes jlaValueIn {
+          from { opacity: 0; transform: translateY(10px); }
+          to { opacity: 1; transform: translateY(0); }
+        }
+        .jla-value-in { animation: jlaValueIn 0.6s cubic-bezier(0.22, 1, 0.36, 1) both; }
+
         @keyframes jlaFloatUp {
           0% { transform: translateY(0) scale(0.85); opacity: 1; }
           100% { transform: translateY(-200px) scale(1.05); opacity: 0; }
@@ -2171,7 +2226,7 @@ export default function App() {
         .jla-react-btn:active { transform: scale(1.2); }
 
         @media (prefers-reduced-motion: reduce) {
-          .jla-orb, .jla-mark-float, .jla-mark-ring, .jla-mascot-bounce, .jla-pulse-dot, .jla-slide-in, .jla-float-up { animation: none !important; }
+          .jla-orb, .jla-mark-float, .jla-mark-ring, .jla-mascot-bounce, .jla-pulse-dot, .jla-slide-in, .jla-float-up, .jla-value-in { animation: none !important; }
         }
       `}</style>
 
