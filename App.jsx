@@ -352,8 +352,13 @@ function Logo({ dark }) {
         >
           Joyful Learning Academy
         </div>
-        <div style={{ color: dark ? COLORS.goldLight : COLORS.gold, fontSize: 10, letterSpacing: 1, fontWeight: 700 }}>
-          LEARN · GROW · THRIVE · EXCEL
+        <div className="flex items-center" style={{ gap: 5, color: dark ? COLORS.goldLight : COLORS.gold, fontSize: 10, letterSpacing: 1.2, fontWeight: 700 }}>
+          {["LEARN", "GROW", "THRIVE", "EXCEL"].map((w, i) => (
+            <React.Fragment key={w}>
+              {i > 0 && <span style={{ opacity: 0.5, fontSize: 8 }}>●</span>}
+              <span>{w}</span>
+            </React.Fragment>
+          ))}
         </div>
       </div>
     </div>
