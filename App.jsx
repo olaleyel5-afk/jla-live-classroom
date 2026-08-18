@@ -1426,53 +1426,54 @@ function TeacherLive({ code, onExit }) {
   return (
     <div className="min-h-screen flex flex-col" style={{ background: "#EDE9DC" }}>
       {/* top bar */}
-      <div className="flex items-center justify-between px-5 py-3 flex-wrap gap-2" style={{ background: COLORS.ink }}>
-        <div className="flex items-center gap-3">
+      <div style={{ background: COLORS.ink }}>
+        <div className="flex items-center justify-between px-4 py-2.5 gap-2">
           <Logo dark />
-          <span className="hidden md:inline-block h-6 w-px" style={{ background: "#33417A" }} />
-          <div className="hidden md:block">
-            <div className="text-sm font-bold" style={{ color: COLORS.cream }}>
-              {meta.title}
-            </div>
-            <div className="text-xs" style={{ color: "#9AA6D0" }}>
-              {subj.emoji} {subj.label}
-            </div>
+          <div className="flex items-center gap-2">
+            {meta.status !== "live" ? (
+              <button onClick={goLive} className="px-3.5 py-1.5 rounded-full text-xs sm:text-sm font-extrabold whitespace-nowrap" style={{ background: COLORS.grass, color: "#fff" }}>
+                ● Go Live
+              </button>
+            ) : (
+              <button onClick={endClass} className="px-3.5 py-1.5 rounded-full text-xs sm:text-sm font-extrabold whitespace-nowrap" style={{ background: COLORS.coral, color: "#fff" }}>
+                End class
+              </button>
+            )}
+            <button onClick={onExit} className="text-xs sm:text-sm font-semibold px-1" style={{ color: "#9AA6D0" }}>
+              Exit
+            </button>
           </div>
         </div>
-        <div className="flex items-center gap-2">
-          <div
-            className="px-3 py-1.5 rounded-full text-sm font-extrabold tracking-widest"
-            style={{ background: "#0000002a", color: COLORS.gold }}
-          >
-            CODE {code}
+
+        <div className="px-4 pb-2.5 flex items-center gap-2 flex-wrap">
+          <div className="text-xs mr-1 truncate max-w-[45%]" style={{ color: "#9AA6D0" }}>
+            <span className="font-bold" style={{ color: COLORS.cream }}>{meta.title}</span>
+            {" · "}{subj.emoji} {subj.label}
           </div>
+
           <button
             onClick={async () => {
               const ok = await copyToClipboard(pupilJoinLink(code));
               setLinkCopied(ok);
               setTimeout(() => setLinkCopied(false), 2000);
             }}
-            className="px-3 py-1.5 rounded-full text-sm font-bold"
-            style={{ background: "#0000002a", color: COLORS.cream }}
+            className="px-2.5 py-1 rounded-full text-xs font-bold flex items-center gap-1 whitespace-nowrap"
+            style={{ background: "#0000002a", color: COLORS.gold }}
+            title="Tap to copy the pupil join link"
           >
-            {linkCopied ? "✓ Link copied" : "🔗 Copy pupil link"}
+            <span className="font-extrabold tracking-widest">{code}</span>
+            <span style={{ color: COLORS.cream, fontWeight: 600 }}>{linkCopied ? "✓ copied" : "🔗 copy link"}</span>
           </button>
-          <button
-            onClick={() => setShowClasswork(true)}
-            className="px-3 py-1.5 rounded-full text-sm font-bold"
-            style={{ background: "#0000002a", color: COLORS.cream }}
-          >
-            📋 Classwork
-          </button>
+
           <div
-            className="px-3 py-1.5 rounded-full text-sm font-bold flex items-center gap-1.5"
+            className="px-2.5 py-1 rounded-full text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
             style={{ background: "#0000002a", color: COLORS.cream }}
           >
             <span
               className={meta.status === "live" ? "jla-pulse-dot" : ""}
               style={{
-                width: 8,
-                height: 8,
+                width: 7,
+                height: 7,
                 borderRadius: 9999,
                 background: meta.status === "live" ? COLORS.grass : "#8A8A8A",
                 display: "inline-block",
@@ -1480,17 +1481,13 @@ function TeacherLive({ code, onExit }) {
             />
             {pupils.length} joined
           </div>
-          {meta.status !== "live" ? (
-            <button onClick={goLive} className="px-4 py-1.5 rounded-full text-sm font-extrabold" style={{ background: COLORS.grass, color: "#fff" }}>
-              ● Go Live
-            </button>
-          ) : (
-            <button onClick={endClass} className="px-4 py-1.5 rounded-full text-sm font-extrabold" style={{ background: COLORS.coral, color: "#fff" }}>
-              End class
-            </button>
-          )}
-          <button onClick={onExit} className="text-sm font-semibold" style={{ color: "#9AA6D0" }}>
-            Exit
+
+          <button
+            onClick={() => setShowClasswork(true)}
+            className="px-2.5 py-1 rounded-full text-xs font-bold whitespace-nowrap"
+            style={{ background: "#0000002a", color: COLORS.cream }}
+          >
+            📋 Classwork
           </button>
         </div>
       </div>
