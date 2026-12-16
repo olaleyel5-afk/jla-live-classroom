@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { safeGet, safeSet, safeSetRetry, safeDelete, safeList } from "./lib/storage.js";
 import { WelcomeScreen, FarewellScreen } from "./Welcome.jsx";
-import { TeacherClasswork, PupilClasswork } from "./Classwork.jsx";
+import { TeacherClasswork, PupilClasswork, Panel } from "./Classwork.jsx";
 import { LOGO_ICON } from "./logo.js";
 
 /* ============================================================
@@ -235,6 +235,11 @@ function teacherLoginLink() {
   return `${origin}${pathname}?role=teacher`;
 }
 
+function classworkPortalLink(code) {
+  const { origin, pathname } = window.location;
+  return `${origin}${pathname}?role=classwork${code ? `&code=${code}` : ""}`;
+}
+
 async function copyToClipboard(text) {
   try {
     await navigator.clipboard.writeText(text);
@@ -273,6 +278,44 @@ function playDing() {
     o.stop(ctx.currentTime + 0.36);
   } catch {
     /* ignore */
+  }
+}
+
+/* ---------- Pupil identity (stable across visits) ---------- */
+
+// Same name in the same class always maps to the same pupil record,
+// so a returning pupil finds their earlier classwork and grades.
+function pupilIdFor(name) {
+  const norm = name.trim().toLowerCase().replace(/\s+/g, " ");
+  return "p" + Array.from(norm).map((c) => c.codePointAt(0).toString(36)).join("-");
+}
+
+async function pupilEnter({ code, name, pin, avatar }) {
+  const meta = await safeGet(`class:${code}:meta`, true);
+  if (!meta) return { error: "Hmm, we can't find that class. Check the code with your teacher." };
+  const id = pupilIdFor(name);
+  const key = `class:${code}:pupil:${id}`;
+  const existing = await safeGet(key, true);
+  if (existing) {
+    const rec = JSON.parse(existing);
+    if ((rec.pin || "") !== pin) return { error: "That PIN doesn't match this name. Try again, or ask your teacher to reset it." };
+    return { session: { code, pupilId: id, name: rec.name, avatar: rec.avatar || avatar, pin, joinedAt: rec.joinedAt } };
+  }
+  const rec = { id, name: name.trim(), avatar, pin, handRaised: false, joinedAt: Date.now() };
+  const ok = await safeSetRetry(key, JSON.stringify(rec), true);
+  if (!ok) return { error: "Couldn't join — check your connection and try again." };
+  return { session: { code, pupilId: id, name: rec.name, avatar, pin, joinedAt: rec.joinedAt } };
+}
+
+function normalizeUrl(raw) {
+  const v = (raw || "").trim();
+  if (!v) return "";
+  const withProto = /^https?:\/\//i.test(v) ? v : `https://${v}`;
+  try {
+    const u = new URL(withProto);
+    return u.hostname.includes(".") ? u.toString() : null;
+  } catch {
+    return null;
   }
 }
 
@@ -485,6 +528,33 @@ function Landing({ onPick }) {
             Enter <span>→</span>
           </div>
         </button>
+
+        <button
+          onClick={() => onPick("classwork")}
+          className="jla-door group text-left rounded-2xl p-6 transition-transform md:col-span-2"
+          style={{
+            background: "rgba(255,255,255,0.03)",
+            border: `1px solid rgba(255,255,255,0.16)`,
+            backdropFilter: "blur(6px)",
+          }}
+        >
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <div className="text-xs font-bold tracking-widest" style={{ color: "#B9C3E4" }}>
+                FOR PUPILS · ANYTIME
+              </div>
+              <div className="mt-2 font-semibold text-xl" style={{ color: COLORS.cream, fontFamily: "Fraunces, serif" }}>
+                My Classwork
+              </div>
+              <div className="mt-1 text-sm" style={{ color: "#AEB9DC" }}>
+                Do and submit your classwork or homework, even after class
+              </div>
+            </div>
+            <div className="text-sm font-semibold group-hover:translate-x-1 transition-all" style={{ color: COLORS.cream }}>
+              Open →
+            </div>
+          </div>
+        </button>
       </div>
 
       <div className="relative z-10 mt-14">
@@ -683,7 +753,7 @@ function TeacherLogin({ onBack, onLogin }) {
 
 /* ================= TEACHER DASHBOARD ================= */
 
-function TeacherDashboard({ teacherName, teacherRole, staffId, onStart, onResume, recent, onLogout }) {
+function TeacherDashboard({ teacherName, teacherRole, staffId, onStart, onResume, onLogout }) {
   const [tab, setTab] = useState("class");
   const [subject, setSubject] = useState("maths");
   const [title, setTitle] = useState("");
@@ -691,18 +761,63 @@ function TeacherDashboard({ teacherName, teacherRole, staffId, onStart, onResume
 
   const [creating, setCreating] = useState(false);
   const [createErr, setCreateErr] = useState("");
+  const [myClasses, setMyClasses] = useState(null);
+  const [portalCopied, setPortalCopied] = useState(false);
+
+  // my classes + submissions waiting to be graded (refreshes every few seconds)
+  const loadMine = useCallback(async () => {
+    const keys = await safeList(`teacher:${staffId}:class:`, true);
+    const recs = (await Promise.all(keys.map((k) => safeGet(k, true)))).filter(Boolean).map((v) => JSON.parse(v));
+    const withPending = await Promise.all(
+      recs.map(async (c) => {
+        const pkeys = await safeList(`class:${c.code}:pending:`, true);
+        const pend = (await Promise.all(pkeys.map((k) => safeGet(k, true)))).filter(Boolean).map((v) => JSON.parse(v));
+        pend.sort((a, b) => a.submittedAt - b.submittedAt);
+        return { ...c, pending: pend };
+      })
+    );
+    withPending.sort((a, b) => b.createdAt - a.createdAt);
+    setMyClasses(withPending);
+  }, [staffId]);
+
+  useEffect(() => {
+    loadMine();
+    const t = setInterval(loadMine, 8000);
+    return () => clearInterval(t);
+  }, [loadMine]);
+
+  const totalPending = (myClasses || []).reduce((n, c) => n + c.pending.length, 0);
 
   const create = async () => {
     setCreating(true);
     setCreateErr("");
     const t = title.trim() || `${SUBJECTS.find((s) => s.id === subject).label} Class`;
-    const code = genCode();
+
+    let link = "";
+    if (meetLink.trim()) {
+      const norm = normalizeUrl(meetLink);
+      if (!norm) {
+        setCreating(false);
+        return setCreateErr("That video link doesn't look right. Paste the full Zoom or Google Meet link, or leave it empty.");
+      }
+      link = norm;
+    }
+
+    // pick a code that isn't already in use, so we never overwrite another class
+    let code = genCode();
+    for (let i = 0; i < 12; i++) {
+      const taken = await safeGet(`class:${code}:meta`, true);
+      if (!taken) break;
+      code = genCode();
+    }
+
     const meta = {
       code,
       subject,
       title: t,
       teacherName,
-      meetLink: meetLink.trim(),
+      staffId,
+      meetLink: link,
       status: "waiting",
       createdAt: Date.now(),
     };
@@ -716,6 +831,9 @@ function TeacherDashboard({ teacherName, teacherRole, staffId, onStart, onResume
       setCreateErr("Couldn't save the class — check your connection and try again.");
       return;
     }
+
+    // remember this class for the teacher (so it survives refreshes and shows grading alerts)
+    await safeSetRetry(`teacher:${staffId}:class:${code}`, JSON.stringify({ code, title: t, subject, createdAt: meta.createdAt }), true);
 
     // confirm it's actually readable before navigating (guards against storage lag)
     let confirmed = false;
@@ -778,6 +896,18 @@ function TeacherDashboard({ teacherName, teacherRole, staffId, onStart, onResume
         <StaffManager currentStaffId={staffId} />
       ) : (
       <div className="max-w-3xl mx-auto px-6 py-10">
+        {totalPending > 0 && (
+          <div
+            className="mb-6 rounded-2xl px-4 py-3 flex items-center gap-3"
+            style={{ background: "#FFF4D6", border: `2px solid ${COLORS.gold}` }}
+          >
+            <span className="text-xl">🔔</span>
+            <div className="text-sm font-bold" style={{ color: COLORS.ink }}>
+              {totalPending} submission{totalPending === 1 ? "" : "s"} waiting to be graded
+            </div>
+          </div>
+        )}
+
         <h1 className="text-2xl font-extrabold" style={{ color: COLORS.ink, fontFamily: "Fraunces, serif" }}>
           Start a new live class
         </h1>
@@ -830,7 +960,7 @@ function TeacherDashboard({ teacherName, teacherRole, staffId, onStart, onResume
               style={{ borderColor: "#E4DEC9" }}
             />
             <p className="text-xs mt-1" style={{ color: "#9A907A" }}>
-              Pupils will see a "Join video call" button on their screen that opens this link.
+              Pupils get a one-tap "Join video" button. You can also add or change the link later, during the class.
             </p>
           </div>
 
@@ -849,33 +979,70 @@ function TeacherDashboard({ teacherName, teacherRole, staffId, onStart, onResume
           </button>
         </div>
 
-        {recent.length > 0 && (
-          <div className="mt-10">
+        <div className="mt-10">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
             <h2 className="text-sm font-extrabold" style={{ color: COLORS.ink }}>
-              RESUME A CLASS FROM TODAY
+              YOUR CLASSES
             </h2>
-            <div className="mt-3 space-y-2">
-              {recent.map((c) => (
-                <button
-                  key={c.code}
-                  onClick={() => onResume(c.code)}
-                  className="w-full flex items-center justify-between rounded-xl px-4 py-3 text-left"
-                  style={{ background: "#fff", boxShadow: "0 2px 8px rgba(18,34,79,0.06)" }}
-                >
-                  <span className="font-semibold" style={{ color: COLORS.ink }}>
-                    {c.title}
-                  </span>
-                  <span
-                    className="text-xs font-bold px-3 py-1 rounded-full"
-                    style={{ background: "#F1EEE3", color: COLORS.ink }}
-                  >
-                    Code {c.code}
-                  </span>
-                </button>
-              ))}
-            </div>
+            <button
+              onClick={async () => {
+                const ok = await copyToClipboard(classworkPortalLink(""));
+                setPortalCopied(ok);
+                setTimeout(() => setPortalCopied(false), 2000);
+              }}
+              className="text-xs font-bold px-3 py-1.5 rounded-full"
+              style={{ background: "#F1EEE3", color: COLORS.ink }}
+            >
+              {portalCopied ? "✓ Link copied" : "🔗 Copy pupil classwork link"}
+            </button>
           </div>
-        )}
+          <div className="mt-3 space-y-2">
+            {myClasses === null && <div className="text-xs" style={{ color: "#9A907A" }}>Loading…</div>}
+            {myClasses?.length === 0 && (
+              <div className="text-xs" style={{ color: "#9A907A" }}>
+                Classes you create will appear here, so you can come back to them and grade classwork anytime.
+              </div>
+            )}
+            {myClasses?.map((c) => (
+              <div key={c.code} className="rounded-xl px-4 py-3" style={{ background: "#fff", boxShadow: "0 2px 8px rgba(18,34,79,0.06)" }}>
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="font-semibold truncate" style={{ color: COLORS.ink }}>
+                      {c.title}
+                    </div>
+                    <div className="text-[11px] font-bold tracking-widest" style={{ color: "#9A907A" }}>
+                      CODE {c.code}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {c.pending.length > 0 && (
+                      <span className="text-xs font-extrabold px-2.5 py-1 rounded-full" style={{ background: COLORS.gold, color: COLORS.ink }}>
+                        {c.pending.length} to grade
+                      </span>
+                    )}
+                    <button
+                      onClick={() => onResume(c.code)}
+                      className="text-xs font-bold px-3 py-1.5 rounded-full"
+                      style={{ background: COLORS.ink, color: COLORS.gold }}
+                    >
+                      Open
+                    </button>
+                  </div>
+                </div>
+                {c.pending.length > 0 && (
+                  <div className="mt-2 text-xs" style={{ color: "#6B6250" }}>
+                    {c.pending.slice(0, 4).map((p) => (
+                      <div key={p.assignmentId + p.pupilId}>
+                        {p.avatar} <span className="font-bold">{p.pupilName}</span> — {p.assignmentTitle}
+                      </div>
+                    ))}
+                    {c.pending.length > 4 && <div>+ {c.pending.length - 4} more</div>}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
       </div>
       )}
     </div>
@@ -1071,6 +1238,10 @@ function TeacherLive({ code, onExit }) {
   const [importErr, setImportErr] = useState("");
   const [linkCopied, setLinkCopied] = useState(false);
   const [showImportMenu, setShowImportMenu] = useState(false);
+  const [pendingCount, setPendingCount] = useState(null);
+  const [showVideo, setShowVideo] = useState(false);
+  const [videoDraft, setVideoDraft] = useState("");
+  const [videoErr, setVideoErr] = useState("");
   const pptxInputRef = useRef(null);
   const slideImagesInputRef = useRef(null);
 
@@ -1088,6 +1259,9 @@ function TeacherLive({ code, onExit }) {
       })
     );
     setPupils(pupilData.filter(Boolean).sort((a, b2) => a.joinedAt - b2.joinedAt));
+
+    const pendKeys = await safeList(`class:${code}:pending:`, true);
+    setPendingCount(pendKeys.length);
 
     const reactKeys = await safeList(`class:${code}:reaction:`, true);
     if (reactKeys.length) {
@@ -1161,6 +1335,36 @@ function TeacherLive({ code, onExit }) {
     const next = { ...meta, status: "ended" };
     setMeta(next);
     await safeSet(`class:${code}:meta`, JSON.stringify(next), true);
+  };
+
+  // ---- video call link (Zoom / Google Meet) ----
+  const openVideoPanel = () => {
+    setVideoDraft(meta?.meetLink || "");
+    setVideoErr("");
+    setShowVideo(true);
+  };
+  const saveVideoLink = async () => {
+    const norm = normalizeUrl(videoDraft);
+    if (norm === null) return setVideoErr("That doesn't look like a link. Paste the full Zoom or Google Meet link.");
+    const next = { ...meta, meetLink: norm };
+    setMeta(next);
+    const ok = await safeSetRetry(`class:${code}:meta`, JSON.stringify(next), true);
+    if (!ok) return setVideoErr("Couldn't save — check your connection and try again.");
+    setShowVideo(false);
+  };
+  const removeVideoLink = async () => {
+    const next = { ...meta, meetLink: "" };
+    setMeta(next);
+    await safeSetRetry(`class:${code}:meta`, JSON.stringify(next), true);
+    setVideoDraft("");
+    setShowVideo(false);
+  };
+
+  // ---- pupils: reset a pupil's PIN (they register again with a new one; their work is kept) ----
+  const resetPupil = async (p) => {
+    if (!window.confirm(`Reset ${p.name}'s PIN? They'll choose a new one next time they join. Their classwork is kept.`)) return;
+    await safeDelete(`class:${code}:pupil:${p.id}`, true);
+    setPupils((prev) => prev.filter((x) => x.id !== p.id));
   };
 
   const setMode = (mode) => saveBoard({ ...board, mode });
@@ -1387,6 +1591,14 @@ function TeacherLive({ code, onExit }) {
     prevHandCount.current = handRaised.length;
   }, [handRaised.length]);
 
+  // ding when a new classwork submission arrives
+  const prevPending = useRef(null);
+  useEffect(() => {
+    if (pendingCount === null) return;
+    if (prevPending.current !== null && pendingCount > prevPending.current) playDing();
+    prevPending.current = pendingCount;
+  }, [pendingCount]);
+
   const [loadWaitMs, setLoadWaitMs] = useState(0);
   useEffect(() => {
     if (meta && board) return;
@@ -1427,7 +1639,7 @@ function TeacherLive({ code, onExit }) {
     <div className="min-h-screen flex flex-col" style={{ background: "#EDE9DC" }}>
       {/* top bar */}
       <div style={{ background: COLORS.ink }}>
-        <div className="flex items-center justify-between px-4 py-2.5 gap-2">
+        <div className="flex items-center justify-between px-4 py-2.5 gap-2 flex-wrap">
           <Logo dark />
           <div className="flex items-center gap-2">
             {meta.status !== "live" ? (
@@ -1484,11 +1696,31 @@ function TeacherLive({ code, onExit }) {
 
           <button
             onClick={() => setShowClasswork(true)}
-            className="px-2.5 py-1 rounded-full text-xs font-bold whitespace-nowrap"
+            className="px-2.5 py-1 rounded-full text-xs font-bold whitespace-nowrap flex items-center gap-1.5"
             style={{ background: "#0000002a", color: COLORS.cream }}
           >
             📋 Classwork
+            {pendingCount > 0 && (
+              <span className="px-1.5 rounded-full font-extrabold" style={{ background: COLORS.gold, color: COLORS.ink, fontSize: 10, lineHeight: "16px" }}>
+                {pendingCount}
+              </span>
+            )}
           </button>
+
+          <div className="flex items-center rounded-full overflow-hidden" style={{ background: "#0000002a" }}>
+            <button
+              onClick={() => (meta.meetLink ? window.open(meta.meetLink, "_blank", "noopener,noreferrer") : openVideoPanel())}
+              className="px-2.5 py-1 text-xs font-bold whitespace-nowrap"
+              style={{ color: COLORS.cream }}
+            >
+              🎥 {meta.meetLink ? "Start call" : "Add video"}
+            </button>
+            {meta.meetLink && (
+              <button onClick={openVideoPanel} className="px-2 py-1 text-xs" style={{ color: "#9AA6D0", borderLeft: "1px solid rgba(255,255,255,0.15)" }} title="Edit video link">
+                ✎
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
@@ -1746,10 +1978,25 @@ function TeacherLive({ code, onExit }) {
               {pupils.map((p) => (
                 <div key={p.id} className="flex items-center gap-2 px-2 py-1.5 rounded-xl" style={{ background: p.handRaised ? "#FFF4D6" : "#F8F6EE" }}>
                   <span className="text-xl">{p.avatar}</span>
-                  <span className="text-sm font-semibold flex-1 truncate" style={{ color: COLORS.ink }}>
-                    {p.name}
-                  </span>
+                  <div className="flex-1 min-w-0">
+                    <div className="text-sm font-semibold truncate" style={{ color: COLORS.ink }}>
+                      {p.name}
+                    </div>
+                    {p.pin && (
+                      <div className="text-[10px] font-bold tracking-widest" style={{ color: "#9A907A" }}>
+                        PIN {p.pin}
+                      </div>
+                    )}
+                  </div>
                   {p.handRaised && <span className="jla-mascot-bounce text-sm">✋</span>}
+                  <button
+                    onClick={() => resetPupil(p)}
+                    className="text-xs px-1.5 py-0.5 rounded-full"
+                    style={{ color: "#9A907A", background: "#EFEBDD" }}
+                    title="Reset this pupil's PIN"
+                  >
+                    ↺
+                  </button>
                 </div>
               ))}
             </div>
@@ -1788,40 +2035,71 @@ function TeacherLive({ code, onExit }) {
             >
               {linkCopied ? "✓ Link copied" : "🔗 Copy pupil join link"}
             </button>
-            {meta.meetLink && (
-              <div className="mt-2 text-xs break-all" style={{ color: "#9AA6D0" }}>
-                🎥 Call link attached
-              </div>
-            )}
+            <div className="mt-2 text-[11px]" style={{ color: "#9AA6D0" }}>
+              Pupils can also open <span className="font-bold">My Classwork</span> on the home page anytime, using this code.
+            </div>
           </div>
         </div>
       </div>
+
       {showClasswork && <TeacherClasswork code={code} onClose={() => setShowClasswork(false)} colors={COLORS} />}
+
+      {showVideo && (
+        <Panel title="🎥 Video call" onClose={() => setShowVideo(false)} accent={COLORS.ink}>
+          <p className="text-sm" style={{ color: "#6B6250" }}>
+            Paste your Zoom or Google Meet link. Pupils get a one-tap "Join video" button on their screen, and you get a "Start call" button here.
+          </p>
+          <input
+            value={videoDraft}
+            onChange={(e) => setVideoDraft(e.target.value)}
+            placeholder="https://meet.google.com/abc-defg-hij"
+            className="mt-3 w-full rounded-xl border px-3 py-2 outline-none text-sm"
+            style={{ borderColor: "#E4DEC9" }}
+          />
+          {videoErr && <div className="mt-2 text-xs font-semibold" style={{ color: COLORS.coral }}>{videoErr}</div>}
+          <div className="mt-3 flex items-center gap-2 flex-wrap">
+            <button onClick={saveVideoLink} className="px-4 py-2 rounded-full text-xs font-extrabold" style={{ background: COLORS.gold, color: COLORS.ink }}>
+              Save link
+            </button>
+            <a href="https://meet.new" target="_blank" rel="noopener noreferrer" className="px-4 py-2 rounded-full text-xs font-bold" style={{ background: "#F1EEE3", color: COLORS.ink }}>
+              Create a new Google Meet ↗
+            </a>
+            {meta.meetLink && (
+              <button onClick={removeVideoLink} className="px-3 py-2 text-xs font-bold" style={{ color: COLORS.coral }}>
+                Remove link
+              </button>
+            )}
+          </div>
+          <p className="mt-3 text-xs" style={{ color: "#9A907A" }}>
+            Tip: tap "Create a new Google Meet", copy the link it gives you, then come back and paste it above.
+          </p>
+        </Panel>
+      )}
     </div>
   );
 }
 
 /* ================= PUPIL LOGIN ================= */
 
-function PupilLogin({ onBack, onJoin, initialCode = "" }) {
+function PupilLogin({ onBack, onJoin, initialCode = "", mode = "join" }) {
+  const portal = mode === "portal";
   const [name, setName] = useState("");
   const [avatar, setAvatar] = useState(AVATARS[0]);
   const [code, setCode] = useState(initialCode);
+  const [pin, setPin] = useState("");
   const [err, setErr] = useState("");
   const [checking, setChecking] = useState(false);
 
-  const submit = async (e) => {
+  const submit = async () => {
     if (!name.trim()) return setErr("What's your name?");
     if (code.trim().length !== 4) return setErr("Class codes are 4 digits.");
+    if (pin.trim().length !== 4) return setErr("Your PIN is 4 digits.");
     setChecking(true);
     setErr("");
-    const meta = await safeGet(`class:${code.trim()}:meta`, true);
+    const res = await pupilEnter({ code: code.trim(), name, pin: pin.trim(), avatar });
     setChecking(false);
-    if (!meta) return setErr("Hmm, we can't find that class. Check the code with your teacher.");
-    const pupilId = uid();
-    const pupil = { id: pupilId, name: name.trim(), avatar, handRaised: false, joinedAt: Date.now() };
-    await safeSet(`class:${code.trim()}:pupil:${pupilId}`, JSON.stringify(pupil), true);
-    onJoin({ code: code.trim(), pupilId, name: name.trim(), avatar });
+    if (res.error) return setErr(res.error);
+    onJoin(res.session);
   };
   const onKey = (e) => {
     if (e.key === "Enter") submit();
@@ -1838,8 +2116,13 @@ function PupilLogin({ onBack, onJoin, initialCode = "" }) {
           <div className="text-center">
             <Mascot size={44} />
             <h2 className="mt-2 text-xl font-extrabold" style={{ color: COLORS.ink, fontFamily: "Fraunces, serif" }}>
-              Join your class!
+              {portal ? "My Classwork" : "Join your class!"}
             </h2>
+            {portal && (
+              <p className="text-xs mt-1" style={{ color: "#9A907A" }}>
+                Log in any time to do and hand in your classwork.
+              </p>
+            )}
           </div>
           <div className="mt-4 space-y-3">
             <div>
@@ -1887,6 +2170,24 @@ function PupilLogin({ onBack, onJoin, initialCode = "" }) {
                 inputMode="numeric"
               />
             </div>
+            <div>
+              <label className="text-xs font-bold" style={{ color: COLORS.ink }}>
+                Your secret PIN
+              </label>
+              <input
+                value={pin}
+                onChange={(e) => setPin(e.target.value.replace(/\D/g, "").slice(0, 4))}
+                onKeyDown={onKey}
+                className="mt-1 w-full rounded-xl border px-3 py-2 outline-none text-center text-2xl tracking-widest font-black"
+                style={{ borderColor: "#DCE6F5", color: COLORS.ink }}
+                placeholder="••••"
+                inputMode="numeric"
+                autoComplete="off"
+              />
+              <p className="text-xs mt-1" style={{ color: "#9A907A" }}>
+                First time? Choose any 4 numbers and remember them. Coming back? Use the same name and PIN.
+              </p>
+            </div>
             {err && <div className="text-sm font-semibold" style={{ color: COLORS.coral }}>{err}</div>}
             <button
               type="button"
@@ -1895,7 +2196,7 @@ function PupilLogin({ onBack, onJoin, initialCode = "" }) {
               className="w-full rounded-xl py-2.5 font-extrabold mt-2"
               style={{ background: COLORS.sky, color: "#fff" }}
             >
-              {checking ? "Checking…" : "Join class 🎉"}
+              {checking ? "Checking…" : portal ? "Open my classwork 📋" : "Join class 🎉"}
             </button>
           </div>
         </div>
@@ -1904,10 +2205,61 @@ function PupilLogin({ onBack, onJoin, initialCode = "" }) {
   );
 }
 
+/* ================= PUPIL PORTAL (classwork, any time) ================= */
+
+function PupilPortal({ session, onLeave, onGoLive }) {
+  const { code, pupilId, avatar, name } = session;
+  const [meta, setMeta] = useState(null);
+  const [open, setOpen] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      const m = await safeGet(`class:${code}:meta`, true);
+      if (!cancelled && m) setMeta(JSON.parse(m));
+    };
+    load();
+    const t = setInterval(load, 5000);
+    return () => {
+      cancelled = true;
+      clearInterval(t);
+    };
+  }, [code]);
+
+  return (
+    <div className="min-h-screen relative overflow-hidden flex flex-col items-center justify-center px-6 text-center" style={{ background: `linear-gradient(160deg, ${COLORS.sky}, ${COLORS.inkDeep})` }}>
+      <FloatingShapes variant="sky" />
+      <div className="relative z-10">
+        <Mascot size={64} />
+        <h2 className="mt-4 text-2xl font-extrabold text-white" style={{ fontFamily: "Fraunces, serif" }}>
+          Hi {avatar} {name}!
+        </h2>
+        <p className="mt-2 text-white/90">{meta ? meta.title : "Your class"} · Classwork &amp; homework</p>
+
+        {meta?.status === "live" && (
+          <button onClick={onGoLive} className="mt-5 px-5 py-2.5 rounded-full font-extrabold text-sm" style={{ background: COLORS.grass, color: "#fff" }}>
+            ● Your class is live — join now
+          </button>
+        )}
+
+        <div className="mt-6 flex items-center justify-center gap-3 flex-wrap">
+          <button onClick={() => setOpen(true)} className="px-5 py-2.5 rounded-full font-bold" style={{ background: COLORS.gold, color: COLORS.ink }}>
+            📋 Open my classwork
+          </button>
+          <button onClick={onLeave} className="px-5 py-2.5 rounded-full font-bold" style={{ background: "rgba(255,255,255,0.15)", color: "#fff" }}>
+            Log out
+          </button>
+        </div>
+      </div>
+      {open && <PupilClasswork code={code} pupilId={pupilId} pupilName={name} avatar={avatar} onClose={() => setOpen(false)} colors={COLORS} />}
+    </div>
+  );
+}
+
 /* ================= PUPIL LIVE ================= */
 
 function PupilLive({ session, onLeave }) {
-  const { code, pupilId, avatar, name } = session;
+  const { code, pupilId, avatar, name, pin, joinedAt } = session;
   const [meta, setMeta] = useState(null);
   const [board, setBoard] = useState(null);
   const [handRaised, setHandRaised] = useState(false);
@@ -1954,7 +2306,7 @@ function PupilLive({ session, onLeave }) {
   const toggleHand = async () => {
     const next = !handRaised;
     setHandRaised(next);
-    await safeSet(`class:${code}:pupil:${pupilId}`, JSON.stringify({ id: pupilId, name, avatar, handRaised: next, joinedAt: Date.now() }), true);
+    await safeSet(`class:${code}:pupil:${pupilId}`, JSON.stringify({ id: pupilId, name, avatar, pin, handRaised: next, joinedAt: joinedAt || Date.now() }), true);
   };
 
   const sendReaction = async (emoji) => {
@@ -1991,6 +2343,9 @@ function PupilLive({ session, onLeave }) {
             Leave
           </button>
         </div>
+        <p className="mt-4 text-xs max-w-xs" style={{ color: "#9AA6D0" }}>
+          You can come back to your classwork any time from the home page: tap "My Classwork".
+        </p>
         {showClasswork && <PupilClasswork code={code} pupilId={pupilId} pupilName={name} avatar={avatar} onClose={() => setShowClasswork(false)} colors={COLORS} />}
       </div>
     );
@@ -2012,7 +2367,20 @@ function PupilLive({ session, onLeave }) {
             <span className="jla-pulse-dot" style={{ width: 8, height: 8, borderRadius: 9999, background: "#fff", display: "inline-block" }} />
             Waiting for your teacher
           </div>
+          {meta.meetLink && (
+            <div className="mt-5">
+              <a href={meta.meetLink} target="_blank" rel="noopener noreferrer" className="inline-block px-5 py-2.5 rounded-full font-extrabold text-sm" style={{ background: COLORS.grass, color: "#fff" }}>
+                🎥 Join video
+              </a>
+            </div>
+          )}
+          <div className="mt-3">
+            <button onClick={() => setShowClasswork(true)} className="px-4 py-2 rounded-full text-sm font-bold" style={{ background: "rgba(255,255,255,0.15)", color: "#fff" }}>
+              📋 Classwork
+            </button>
+          </div>
         </div>
+        {showClasswork && <PupilClasswork code={code} pupilId={pupilId} pupilName={name} avatar={avatar} onClose={() => setShowClasswork(false)} colors={COLORS} />}
       </div>
     );
   }
@@ -2023,11 +2391,11 @@ function PupilLive({ session, onLeave }) {
 
   return (
     <div className="min-h-screen flex flex-col" style={{ background: "#EDE9DC" }}>
-      <div className="flex items-center justify-between px-4 py-3" style={{ background: COLORS.ink }}>
-        <div className="flex items-center gap-2">
+      <div className="flex items-center justify-between px-4 py-3 gap-2" style={{ background: COLORS.ink }}>
+        <div className="flex items-center gap-2 min-w-0">
           <span className="text-xl">{avatar}</span>
-          <div>
-            <div className="text-sm font-bold" style={{ color: COLORS.cream }}>
+          <div className="min-w-0">
+            <div className="text-sm font-bold truncate" style={{ color: COLORS.cream }}>
               {meta.title}
             </div>
             <div className="text-xs" style={{ color: "#9AA6D0" }}>
@@ -2035,13 +2403,13 @@ function PupilLive({ session, onLeave }) {
             </div>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           {meta.meetLink && (
-            <a href={meta.meetLink} target="_blank" rel="noopener noreferrer" className="text-xs font-bold px-3 py-1.5 rounded-full" style={{ background: COLORS.grass, color: "#fff" }}>
-              🎥 Join call
+            <a href={meta.meetLink} target="_blank" rel="noopener noreferrer" className="text-xs font-bold px-3 py-1.5 rounded-full whitespace-nowrap" style={{ background: COLORS.grass, color: "#fff" }}>
+              🎥 Join video
             </a>
           )}
-          <button onClick={() => setShowClasswork(true)} className="text-xs font-bold px-3 py-1.5 rounded-full" style={{ background: COLORS.gold, color: COLORS.ink }}>
+          <button onClick={() => setShowClasswork(true)} className="text-xs font-bold px-3 py-1.5 rounded-full whitespace-nowrap" style={{ background: COLORS.gold, color: COLORS.ink }}>
             📋 Classwork
           </button>
           <button onClick={onLeave} className="text-xs font-semibold" style={{ color: "#9AA6D0" }}>
@@ -2144,19 +2512,18 @@ function getUrlParams() {
 
 export default function App() {
   const initial = getUrlParams();
-  const intendedView = initial.role === "teacher" ? "teacherLogin" : initial.role === "pupil" ? "pupilLogin" : "landing";
+  const intendedView =
+    initial.role === "teacher" ? "teacherLogin" : initial.role === "pupil" ? "pupilLogin" : initial.role === "classwork" ? "portalLogin" : "landing";
   const [view, setView] = useState("welcome");
   const [initialPupilCode] = useState(initial.code || "");
   const [teacherName, setTeacherName] = useState("");
   const [teacherRole, setTeacherRole] = useState("");
   const [staffId, setStaffId] = useState("");
   const [teacherCode, setTeacherCode] = useState("");
-  const [recentClasses, setRecentClasses] = useState([]);
   const [pupilSession, setPupilSession] = useState(null);
 
   const startClass = (code) => {
     setTeacherCode(code);
-    setRecentClasses((prev) => [{ code, title: `Class ${code}` }, ...prev.filter((c) => c.code !== code)].slice(0, 5));
     setView("teacherLive");
   };
 
@@ -2234,7 +2601,7 @@ export default function App() {
 
       {view === "landing" && (
         <Landing
-          onPick={(role) => setView(role === "teacher" ? "teacherLogin" : "pupilLogin")}
+          onPick={(role) => setView(role === "teacher" ? "teacherLogin" : role === "classwork" ? "portalLogin" : "pupilLogin")}
         />
       )}
 
@@ -2257,7 +2624,6 @@ export default function App() {
           staffId={staffId}
           onStart={startClass}
           onResume={(code) => { setTeacherCode(code); setView("teacherLive"); }}
-          recent={recentClasses}
           onLogout={() => { setTeacherName(""); setTeacherRole(""); setStaffId(""); setView("farewell"); }}
         />
       )}
@@ -2268,6 +2634,14 @@ export default function App() {
 
       {view === "pupilLogin" && (
         <PupilLogin initialCode={initialPupilCode} onBack={() => setView("landing")} onJoin={(session) => { setPupilSession(session); setView("pupilLive"); }} />
+      )}
+
+      {view === "portalLogin" && (
+        <PupilLogin mode="portal" initialCode={initialPupilCode} onBack={() => setView("landing")} onJoin={(session) => { setPupilSession(session); setView("pupilPortal"); }} />
+      )}
+
+      {view === "pupilPortal" && pupilSession && (
+        <PupilPortal session={pupilSession} onGoLive={() => setView("pupilLive")} onLeave={() => { setPupilSession(null); setView("farewell"); }} />
       )}
 
       {view === "pupilLive" && pupilSession && (
