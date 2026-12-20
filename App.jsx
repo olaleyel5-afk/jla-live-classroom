@@ -290,9 +290,12 @@ function pupilIdFor(name) {
   return "p" + Array.from(norm).map((c) => c.codePointAt(0).toString(36)).join("-");
 }
 
-async function pupilEnter({ code, name, pin, avatar }) {
-  const meta = await safeGet(`class:${code}:meta`, true);
-  if (!meta) return { error: "Hmm, we can't find that class. Check the code with your teacher." };
+async function pupilEnter({ code, name, pin, avatar, mode = "join" }) {
+  const metaRaw = await safeGet(`class:${code}:meta`, true);
+  if (!metaRaw) return { error: "Hmm, we can't find that class. Check the code with your teacher." };
+  if (mode === "join" && isOver(JSON.parse(metaRaw), Date.now())) {
+    return { error: "This class has ended. To do or hand in your classwork, go back and tap \"My Classwork\"." };
+  }
   const id = pupilIdFor(name);
   const key = `class:${code}:pupil:${id}`;
   const existing = await safeGet(key, true);
@@ -317,6 +320,175 @@ function normalizeUrl(raw) {
   } catch {
     return null;
   }
+}
+
+/* ---------- Scheduling helpers ---------- */
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+function fmtTime(d) {
+  let h = d.getHours();
+  const m = String(d.getMinutes()).padStart(2, "0");
+  const ap = h >= 12 ? "PM" : "AM";
+  h = h % 12 || 12;
+  return `${h}:${m} ${ap}`;
+}
+
+// "Today, 9:00 AM" / "Tomorrow, 9:00 AM" / "Mon 21 Dec, 9:00 AM"
+function fmtWhen(ts) {
+  const d = new Date(ts);
+  const now = new Date();
+  const tomorrow = new Date(now.getTime() + 86400000);
+  if (d.toDateString() === now.toDateString()) return `Today, ${fmtTime(d)}`;
+  if (d.toDateString() === tomorrow.toDateString()) return `Tomorrow, ${fmtTime(d)}`;
+  return `${WEEKDAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]}, ${fmtTime(d)}`;
+}
+
+// always the full date (for invitations that will be read later)
+function fmtAbsolute(ts) {
+  const d = new Date(ts);
+  return `${WEEKDAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}, ${fmtTime(d)}`;
+}
+
+function fmtCountdown(ms) {
+  if (ms <= 0) return "now";
+  const m = Math.floor(ms / 60000);
+  if (m < 1) return "less than a minute";
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h} h ${m % 60} min`;
+  const d = Math.floor(h / 24);
+  return `${d} day${d > 1 ? "s" : ""} ${h % 24} h`;
+}
+
+function toLocalInputValue(ts) {
+  const d = new Date(ts);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function parseLocalInput(v) {
+  if (!v) return null;
+  const t = new Date(v).getTime();
+  return Number.isNaN(t) ? null : t;
+}
+
+// default: the next full hour after one hour from now
+function defaultStartValue() {
+  const d = new Date(Date.now() + 60 * 60 * 1000);
+  d.setMinutes(0, 0, 0);
+  return toLocalInputValue(d.getTime());
+}
+
+// a message the teacher can paste into WhatsApp / SMS
+function inviteText(m) {
+  const subj = SUBJECTS.find((s) => s.id === m.subject);
+  return (
+    `📚 Joyful Learning Academy\n` +
+    `${subj ? subj.label + " — " : ""}${m.title}\n` +
+    (m.startsAt ? `🗓 ${fmtAbsolute(m.startsAt)}\n` : "") +
+    `\nJoin here: ${pupilJoinLink(m.code)}\nClass code: ${m.code}\n` +
+    `\nAfter class, open "My Classwork" on the same site to do and hand in your classwork.`
+  );
+}
+
+function useNow(ms = 30000) {
+  const [n, setN] = useState(Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setN(Date.now()), ms);
+    return () => clearInterval(t);
+  }, [ms]);
+  return n;
+}
+
+// remove every record that belongs to one class (used when a scheduled lesson is cancelled)
+async function deleteClassData(code) {
+  const keys = await safeList(`class:${code}:`, true);
+  await Promise.all(keys.map((k) => safeDelete(k, true)));
+}
+
+/* ---------- Class lifecycle & summaries ---------- */
+
+const HOUR_MS = 3600000;
+
+// A class that was never ended is treated as over after a while, so old classes can't be joined forever.
+function isStale(meta, now = Date.now()) {
+  if (!meta || meta.status === "ended") return false;
+  if (meta.startsAt) return now > meta.startsAt + Math.max(meta.durationMin || 45, 60) * 60000 + 3 * HOUR_MS;
+  return now > (meta.liveStartedAt || meta.createdAt || now) + 12 * HOUR_MS;
+}
+
+function isOver(meta, now = Date.now()) {
+  return !!meta && (meta.status === "ended" || isStale(meta, now));
+}
+
+function fmtDuration(ms) {
+  const m = Math.round(ms / 60000);
+  if (m < 1) return "under a minute";
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60);
+  return m % 60 ? `${h} h ${m % 60} min` : `${h} h`;
+}
+
+async function buildSummary(code, meta, extra = {}) {
+  const pkeys = await safeList(`class:${code}:pupil:`, true);
+  const pupils = (await Promise.all(pkeys.map((k) => safeGet(k, true))))
+    .filter(Boolean)
+    .map((v) => {
+      const p = JSON.parse(v);
+      return { name: p.name, avatar: p.avatar, joinedAt: p.joinedAt };
+    })
+    .sort((a, b) => a.joinedAt - b.joinedAt);
+  const braw = await safeGet(`class:${code}:board`, true);
+  const board = braw ? JSON.parse(braw) : null;
+  const sraw = await safeGet(`class:${code}:stats`, true);
+  const stats = sraw ? JSON.parse(sraw) : {};
+  const held = !!meta.liveStartedAt;
+  const endedAt = extra.endedAt || (extra.auto && held ? meta.liveStartedAt + (meta.durationMin || 45) * 60000 : Date.now());
+  return {
+    code,
+    title: meta.title,
+    subject: meta.subject,
+    teacherName: meta.teacherName,
+    scheduledFor: meta.startsAt || null,
+    startedAt: meta.liveStartedAt || null,
+    endedAt,
+    held,
+    autoEnded: !!extra.auto,
+    durationMs: held ? Math.max(0, endedAt - meta.liveStartedAt) : 0,
+    pupils,
+    slidesCount: board?.slides?.length ?? 0,
+    reactions: stats.reactions || 0,
+    handsRaised: stats.hands || 0,
+  };
+}
+
+// Ends a class: writes its summary and marks it ended.
+async function finalizeClass(code, meta, extra = {}) {
+  const summary = await buildSummary(code, meta, extra);
+  await safeSetRetry(`class:${code}:summary`, JSON.stringify(summary), true);
+  await safeSetRetry(`class:${code}:meta`, JSON.stringify({ ...meta, status: "ended", endedAt: summary.endedAt }), true);
+  return summary;
+}
+
+function summaryText(s, work) {
+  const subj = SUBJECTS.find((x) => x.id === s.subject);
+  const lines = [
+    `📊 Class summary — Joyful Learning Academy`,
+    `${subj ? subj.label + " — " : ""}${s.title}`,
+    s.teacherName ? `Teacher: ${s.teacherName}` : null,
+    s.held ? `Date: ${fmtAbsolute(s.startedAt)}` : `Scheduled: ${s.scheduledFor ? fmtAbsolute(s.scheduledFor) : "—"} (class was not held)`,
+    s.held ? `Length: ${fmtDuration(s.durationMs)}${s.autoEnded ? " (approx. — class was not ended manually)" : ""}` : null,
+    `Pupils joined: ${s.pupils.length}${s.pupils.length ? " — " + s.pupils.map((p) => p.name).join(", ") : ""}`,
+    `Slides prepared: ${s.slidesCount}`,
+    `Hands raised: ${s.handsRaised} · Reactions: ${s.reactions}`,
+  ].filter(Boolean);
+  if (work && work.length) {
+    lines.push("", "Classwork:");
+    work.forEach((w) => lines.push(`• ${w.title}: ${w.submitted} submitted, ${w.graded} graded${w.avg !== null ? `, average ${w.avg}/100` : ""}`));
+  }
+  return lines.join("\n");
 }
 
 /* ---------- Shared decorative bits ---------- */
@@ -758,26 +930,60 @@ function TeacherDashboard({ teacherName, teacherRole, staffId, onStart, onResume
   const [subject, setSubject] = useState("maths");
   const [title, setTitle] = useState("");
   const [meetLink, setMeetLink] = useState("");
+  const [when, setWhen] = useState("now"); // "now" | "later"
+  const [startValue, setStartValue] = useState(defaultStartValue());
+  const [duration, setDuration] = useState(45);
 
   const [creating, setCreating] = useState(false);
   const [createErr, setCreateErr] = useState("");
   const [myClasses, setMyClasses] = useState(null);
   const [portalCopied, setPortalCopied] = useState(false);
+  const [justScheduled, setJustScheduled] = useState(null);
+  const [inviteCopied, setInviteCopied] = useState(false);
+
+  const [summaryFor, setSummaryFor] = useState(null);
+  const [showAllPast, setShowAllPast] = useState(false);
+  const [editing, setEditing] = useState(null); // code of the lesson being rescheduled
+  const [editValue, setEditValue] = useState("");
+  const [editDuration, setEditDuration] = useState(45);
+  const [editErr, setEditErr] = useState("");
+  const now = useNow(20000);
 
   // my classes + submissions waiting to be graded (refreshes every few seconds)
   const loadMine = useCallback(async () => {
     const keys = await safeList(`teacher:${staffId}:class:`, true);
     const recs = (await Promise.all(keys.map((k) => safeGet(k, true)))).filter(Boolean).map((v) => JSON.parse(v));
-    const withPending = await Promise.all(
+    const full = await Promise.all(
       recs.map(async (c) => {
-        const pkeys = await safeList(`class:${c.code}:pending:`, true);
+        const [pkeys, mraw, sraw] = await Promise.all([
+          safeList(`class:${c.code}:pending:`, true),
+          safeGet(`class:${c.code}:meta`, true),
+          safeGet(`class:${c.code}:summary`, true),
+        ]);
         const pend = (await Promise.all(pkeys.map((k) => safeGet(k, true)))).filter(Boolean).map((v) => JSON.parse(v));
         pend.sort((a, b) => a.submittedAt - b.submittedAt);
-        return { ...c, pending: pend };
+        const meta = mraw ? JSON.parse(mraw) : null;
+        return {
+          ...c,
+          pending: pend,
+          meta,
+          summary: sraw ? JSON.parse(sraw) : null,
+          status: meta ? meta.status : "gone",
+          startsAt: meta?.startsAt ?? c.startsAt ?? null,
+          durationMin: meta?.durationMin ?? c.durationMin ?? null,
+        };
       })
     );
-    withPending.sort((a, b) => b.createdAt - a.createdAt);
-    setMyClasses(withPending);
+    // classes that were never ended (teacher closed the page, or the lesson was never taken) close themselves
+    for (const c of full) {
+      if (c.meta && isStale(c.meta, Date.now())) {
+        c.summary = await finalizeClass(c.code, c.meta, { auto: true });
+        c.status = "ended";
+      }
+    }
+    const visible = full.filter((c) => c.status !== "gone");
+    visible.sort((a, b) => b.createdAt - a.createdAt);
+    setMyClasses(visible);
   }, [staffId]);
 
   useEffect(() => {
@@ -786,12 +992,36 @@ function TeacherDashboard({ teacherName, teacherRole, staffId, onStart, onResume
     return () => clearInterval(t);
   }, [loadMine]);
 
+  const GRACE = 3 * 60 * 60 * 1000; // a lesson that is 3+ hours overdue moves out of "Upcoming"
+  const upcoming = (myClasses || [])
+    .filter((c) => c.startsAt && c.status !== "ended" && c.startsAt + GRACE > now)
+    .sort((a, b) => a.startsAt - b.startsAt);
+  const active = (myClasses || []).filter((c) => c.status !== "ended" && !upcoming.includes(c));
+  const past = (myClasses || [])
+    .filter((c) => c.status === "ended")
+    .sort((a, b) => (b.summary?.endedAt || b.createdAt) - (a.summary?.endedAt || a.createdAt));
+  const visiblePast = showAllPast ? past : past.slice(0, 6);
   const totalPending = (myClasses || []).reduce((n, c) => n + c.pending.length, 0);
+  const next = upcoming.find((c) => c.status !== "live");
+  const showNext = next && next.startsAt - now <= 60 * 60 * 1000;
 
   const create = async () => {
     setCreating(true);
     setCreateErr("");
     const t = title.trim() || `${SUBJECTS.find((s) => s.id === subject).label} Class`;
+
+    let startsAt = null;
+    if (when === "later") {
+      startsAt = parseLocalInput(startValue);
+      if (!startsAt) {
+        setCreating(false);
+        return setCreateErr("Pick the date and time for the lesson.");
+      }
+      if (startsAt < Date.now() - 60000) {
+        setCreating(false);
+        return setCreateErr("That time has already passed. Pick a time in the future.");
+      }
+    }
 
     let link = "";
     if (meetLink.trim()) {
@@ -811,6 +1041,7 @@ function TeacherDashboard({ teacherName, teacherRole, staffId, onStart, onResume
       code = genCode();
     }
 
+    const durationMin = when === "later" ? duration : null;
     const meta = {
       code,
       subject,
@@ -820,6 +1051,8 @@ function TeacherDashboard({ teacherName, teacherRole, staffId, onStart, onResume
       meetLink: link,
       status: "waiting",
       createdAt: Date.now(),
+      startsAt,
+      durationMin,
     };
     const board = { mode: "slide", slideIndex: 0, slides: [{ id: uid(), title: t, body: "" }], drawData: null, worksheetImage: null, textContent: "" };
 
@@ -833,9 +1066,13 @@ function TeacherDashboard({ teacherName, teacherRole, staffId, onStart, onResume
     }
 
     // remember this class for the teacher (so it survives refreshes and shows grading alerts)
-    await safeSetRetry(`teacher:${staffId}:class:${code}`, JSON.stringify({ code, title: t, subject, createdAt: meta.createdAt }), true);
+    await safeSetRetry(
+      `teacher:${staffId}:class:${code}`,
+      JSON.stringify({ code, title: t, subject, createdAt: meta.createdAt, startsAt, durationMin }),
+      true
+    );
 
-    // confirm it's actually readable before navigating (guards against storage lag)
+    // confirm it's actually readable before continuing (guards against storage lag)
     let confirmed = false;
     for (let i = 0; i < 5; i++) {
       const check = await safeGet(`class:${code}:meta`, true);
@@ -848,10 +1085,176 @@ function TeacherDashboard({ teacherName, teacherRole, staffId, onStart, onResume
 
     setCreating(false);
     if (!confirmed) {
-      setCreateErr(`Class ${code} was created but isn't loading back yet. Wait a moment and tap "Create class" again, or try Resume if it appears below.`);
+      setCreateErr(`Class ${code} was created but isn't loading back yet. Wait a moment and tap "Create class" again, or try Open if it appears below.`);
+      return;
+    }
+    if (when === "later") {
+      setJustScheduled({ code, title: t, subject, startsAt });
+      setInviteCopied(false);
+      setTitle("");
+      setStartValue(defaultStartValue());
+      loadMine();
       return;
     }
     onStart(code);
+  };
+
+  const startReschedule = (c) => {
+    setEditing(c.code);
+    setEditValue(toLocalInputValue(c.startsAt));
+    setEditDuration(c.durationMin || 45);
+    setEditErr("");
+  };
+
+  const saveReschedule = async (c) => {
+    const ts = parseLocalInput(editValue);
+    if (!ts) return setEditErr("Pick the date and time.");
+    if (ts < Date.now() - 60000) return setEditErr("That time has already passed.");
+    const mraw = await safeGet(`class:${c.code}:meta`, true);
+    if (!mraw) return setEditErr("Couldn't find that class.");
+    const meta = { ...JSON.parse(mraw), startsAt: ts, durationMin: editDuration };
+    const ok1 = await safeSetRetry(`class:${c.code}:meta`, JSON.stringify(meta), true);
+    const ok2 = await safeSetRetry(
+      `teacher:${staffId}:class:${c.code}`,
+      JSON.stringify({ code: c.code, title: c.title, subject: c.subject, createdAt: c.createdAt, startsAt: ts, durationMin: editDuration }),
+      true
+    );
+    if (!ok1 || !ok2) return setEditErr("Couldn't save — check your connection and try again.");
+    setEditing(null);
+    loadMine();
+  };
+
+  const removeLesson = async (c) => {
+    if (!window.confirm(`Cancel "${c.title}" and delete everything in it (slides, classwork, pupil list)? This can't be undone.`)) return;
+    await deleteClassData(c.code);
+    await safeDelete(`teacher:${staffId}:class:${c.code}`, true);
+    if (justScheduled?.code === c.code) setJustScheduled(null);
+    loadMine();
+  };
+
+  const renderRow = (c, isUpcoming) => {
+    const isPast = c.status === "ended";
+    const subjInfo = SUBJECTS.find((s) => s.id === c.subject);
+    const diff = c.startsAt ? c.startsAt - now : null;
+    const soon = isUpcoming && diff !== null && diff <= 15 * 60 * 1000 && c.status !== "live";
+    return (
+      <div
+        key={c.code}
+        className="rounded-xl px-4 py-3"
+        style={{ background: "#fff", boxShadow: "0 2px 8px rgba(18,34,79,0.06)", border: soon ? `2px solid ${COLORS.gold}` : "2px solid transparent" }}
+      >
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="font-semibold truncate" style={{ color: COLORS.ink }}>
+              {subjInfo ? subjInfo.emoji + " " : ""}
+              {c.title}
+            </div>
+            {c.startsAt && (
+              <div className="text-xs font-bold" style={{ color: c.status === "live" ? COLORS.grass : diff <= 0 ? COLORS.coral : "#6B6250" }}>
+                🗓 {fmtWhen(c.startsAt)}
+                {c.status === "live"
+                  ? " · ● Live now"
+                  : isUpcoming
+                  ? diff > 0
+                    ? ` · in ${fmtCountdown(diff)}`
+                    : " · time to start!"
+                  : ""}
+              </div>
+            )}
+            {isPast && (
+              <div className="text-xs font-semibold" style={{ color: "#6B6250" }}>
+                {c.summary
+                  ? c.summary.held
+                    ? `${fmtWhen(c.summary.startedAt)} · ${fmtDuration(c.summary.durationMs)} · ${c.summary.pupils.length} pupil${c.summary.pupils.length === 1 ? "" : "s"}`
+                    : "Not held"
+                  : "Ended"}
+              </div>
+            )}
+            <div className="text-[11px] font-bold tracking-widest" style={{ color: "#9A907A" }}>
+              {isPast ? "ENDED · " : ""}CODE {c.code}
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {c.pending.length > 0 && (
+              <span className="text-xs font-extrabold px-2.5 py-1 rounded-full" style={{ background: COLORS.gold, color: COLORS.ink }}>
+                {c.pending.length} to grade
+              </span>
+            )}
+            {isPast && (
+              <button
+                onClick={() => setSummaryFor(c.code)}
+                className="text-xs font-bold px-3 py-1.5 rounded-full"
+                style={{ background: COLORS.gold, color: COLORS.ink }}
+              >
+                📊 Summary
+              </button>
+            )}
+            <button
+              onClick={() => onResume(c.code)}
+              className="text-xs font-bold px-3 py-1.5 rounded-full"
+              style={{ background: isPast ? "#F1EEE3" : COLORS.ink, color: isPast ? COLORS.ink : COLORS.gold }}
+            >
+              {isUpcoming && c.status !== "live" ? "Prepare" : "Open"}
+            </button>
+          </div>
+        </div>
+
+        {isUpcoming && (
+          <div className="mt-2 flex items-center gap-4">
+            <button onClick={() => (editing === c.code ? setEditing(null) : startReschedule(c))} className="text-xs font-bold" style={{ color: COLORS.sky }}>
+              ✎ Reschedule
+            </button>
+            <button onClick={() => removeLesson(c)} className="text-xs font-bold" style={{ color: COLORS.coral }}>
+              Cancel lesson
+            </button>
+          </div>
+        )}
+
+        {editing === c.code && (
+          <div className="mt-3 rounded-lg p-3" style={{ background: "#F8F6EE" }}>
+            <div className="flex items-center gap-2 flex-wrap">
+              <input
+                type="datetime-local"
+                value={editValue}
+                onChange={(e) => setEditValue(e.target.value)}
+                className="rounded-lg border px-2 py-1.5 text-sm outline-none"
+                style={{ borderColor: "#E4DEC9" }}
+              />
+              <select
+                value={editDuration}
+                onChange={(e) => setEditDuration(Number(e.target.value))}
+                className="rounded-lg border px-2 py-1.5 text-sm outline-none"
+                style={{ borderColor: "#E4DEC9" }}
+              >
+                {[30, 45, 60, 90, 120].map((m) => (
+                  <option key={m} value={m}>
+                    {m} min
+                  </option>
+                ))}
+              </select>
+              <button onClick={() => saveReschedule(c)} className="text-xs font-extrabold px-3 py-1.5 rounded-full" style={{ background: COLORS.gold, color: COLORS.ink }}>
+                Save
+              </button>
+            </div>
+            {editErr && <div className="mt-2 text-xs font-semibold" style={{ color: COLORS.coral }}>{editErr}</div>}
+            <div className="mt-2 text-[11px]" style={{ color: "#9A907A" }}>
+              Pupils with the class code will see the new time automatically.
+            </div>
+          </div>
+        )}
+
+        {c.pending.length > 0 && (
+          <div className="mt-2 text-xs" style={{ color: "#6B6250" }}>
+            {c.pending.slice(0, 4).map((p) => (
+              <div key={p.assignmentId + p.pupilId}>
+                {p.avatar} <span className="font-bold">{p.pupilName}</span> — {p.assignmentTitle}
+              </div>
+            ))}
+            {c.pending.length > 4 && <div>+ {c.pending.length - 4} more</div>}
+          </div>
+        )}
+      </div>
+    );
   };
 
   return (
@@ -880,7 +1283,7 @@ function TeacherDashboard({ teacherName, teacherRole, staffId, onStart, onResume
             className="px-4 py-2 rounded-full text-sm font-bold"
             style={{ background: tab === "class" ? COLORS.ink : "#F1EEE3", color: tab === "class" ? COLORS.gold : "#6B6250" }}
           >
-            Start a Class
+            Classes
           </button>
           <button
             onClick={() => setTab("staff")}
@@ -892,10 +1295,29 @@ function TeacherDashboard({ teacherName, teacherRole, staffId, onStart, onResume
         </div>
       )}
 
+      {summaryFor && <ClassSummary code={summaryFor} onClose={() => setSummaryFor(null)} />}
+
       {tab === "staff" && teacherRole === "admin" ? (
         <StaffManager currentStaffId={staffId} />
       ) : (
       <div className="max-w-3xl mx-auto px-6 py-10">
+        {showNext && (
+          <div className="mb-4 rounded-2xl px-4 py-3 flex items-center justify-between gap-3 flex-wrap" style={{ background: COLORS.ink }}>
+            <div className="min-w-0">
+              <div className="text-[11px] font-bold tracking-widest" style={{ color: COLORS.gold }}>
+                {next.startsAt - now > 0 ? "NEXT LESSON" : "TIME TO START"}
+              </div>
+              <div className="text-sm font-bold truncate" style={{ color: COLORS.cream }}>
+                {next.title} · {fmtWhen(next.startsAt)}
+                {next.startsAt - now > 0 ? ` · in ${fmtCountdown(next.startsAt - now)}` : ""}
+              </div>
+            </div>
+            <button onClick={() => onResume(next.code)} className="text-xs font-extrabold px-4 py-2 rounded-full" style={{ background: COLORS.gold, color: COLORS.ink }}>
+              Open lesson →
+            </button>
+          </div>
+        )}
+
         {totalPending > 0 && (
           <div
             className="mb-6 rounded-2xl px-4 py-3 flex items-center gap-3"
@@ -908,15 +1330,85 @@ function TeacherDashboard({ teacherName, teacherRole, staffId, onStart, onResume
           </div>
         )}
 
+        {justScheduled && (
+          <div className="mb-6 rounded-2xl p-5" style={{ background: "#fff", border: `2px solid ${COLORS.grass}`, boxShadow: "0 4px 20px rgba(18,34,79,0.08)" }}>
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="text-sm font-extrabold" style={{ color: COLORS.grass }}>
+                  ✅ Lesson scheduled
+                </div>
+                <div className="mt-1 font-bold" style={{ color: COLORS.ink }}>
+                  {justScheduled.title}
+                </div>
+                <div className="text-sm" style={{ color: "#6B6250" }}>
+                  🗓 {fmtAbsolute(justScheduled.startsAt)}
+                </div>
+              </div>
+              <button onClick={() => setJustScheduled(null)} className="text-xl leading-none" style={{ color: "#9A907A" }}>
+                ×
+              </button>
+            </div>
+            <div className="mt-3 text-xs font-bold tracking-widest" style={{ color: "#9A907A" }}>
+              CLASS CODE
+            </div>
+            <div className="text-3xl font-black tracking-widest" style={{ color: COLORS.ink, fontFamily: "Fraunces, serif" }}>
+              {justScheduled.code}
+            </div>
+            <div className="mt-3 flex items-center gap-2 flex-wrap">
+              <button
+                onClick={async () => {
+                  const ok = await copyToClipboard(inviteText(justScheduled));
+                  setInviteCopied(ok);
+                  setTimeout(() => setInviteCopied(false), 2500);
+                }}
+                className="text-xs font-extrabold px-4 py-2 rounded-full"
+                style={{ background: COLORS.ink, color: COLORS.gold }}
+              >
+                {inviteCopied ? "✓ Invite copied" : "📋 Copy invite message"}
+              </button>
+              <a
+                href={`https://wa.me/?text=${encodeURIComponent(inviteText(justScheduled))}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-xs font-extrabold px-4 py-2 rounded-full"
+                style={{ background: "#25D366", color: "#fff" }}
+              >
+                Share on WhatsApp
+              </a>
+              <button onClick={() => onResume(justScheduled.code)} className="text-xs font-bold px-4 py-2 rounded-full" style={{ background: "#F1EEE3", color: COLORS.ink }}>
+                Prepare lesson →
+              </button>
+            </div>
+          </div>
+        )}
+
         <h1 className="text-2xl font-extrabold" style={{ color: COLORS.ink, fontFamily: "Fraunces, serif" }}>
-          Start a new live class
+          {when === "later" ? "Schedule a lesson" : "Start a new live class"}
         </h1>
         <p className="text-sm mt-1" style={{ color: "#6B6250" }}>
-          Pick a subject, name the class, and go live — pupils join with a 4-digit code.
+          {when === "later"
+            ? "Pick a date and time. You get a class code to share now, and you can prepare your slides before the lesson."
+            : "Pick a subject, name the class, and go live — pupils join with a 4-digit code."}
         </p>
 
         <div className="mt-6 rounded-2xl p-6" style={{ background: "#fff", boxShadow: "0 4px 20px rgba(18,34,79,0.08)" }}>
-          <div className="text-xs font-bold mb-2" style={{ color: COLORS.ink }}>
+          <div className="flex gap-2 p-1 rounded-full" style={{ background: "#F1EEE3" }}>
+            {[
+              { id: "now", label: "Start now" },
+              { id: "later", label: "🗓 Schedule for later" },
+            ].map((o) => (
+              <button
+                key={o.id}
+                onClick={() => setWhen(o.id)}
+                className="flex-1 px-3 py-2 rounded-full text-sm font-bold transition-all"
+                style={{ background: when === o.id ? COLORS.ink : "transparent", color: when === o.id ? COLORS.gold : "#6B6250" }}
+              >
+                {o.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="text-xs font-bold mt-5 mb-2" style={{ color: COLORS.ink }}>
             SUBJECT
           </div>
           <div className="flex gap-2 flex-wrap">
@@ -948,6 +1440,40 @@ function TeacherDashboard({ teacherName, teacherRole, staffId, onStart, onResume
             />
           </div>
 
+          {when === "later" && (
+            <div className="mt-4 flex gap-3 flex-wrap items-end">
+              <div className="flex-1 min-w-[200px]">
+                <label className="text-xs font-bold" style={{ color: COLORS.ink }}>
+                  DATE AND TIME
+                </label>
+                <input
+                  type="datetime-local"
+                  value={startValue}
+                  onChange={(e) => setStartValue(e.target.value)}
+                  className="mt-1 w-full rounded-xl border px-3 py-2 outline-none"
+                  style={{ borderColor: "#E4DEC9" }}
+                />
+              </div>
+              <div>
+                <label className="text-xs font-bold" style={{ color: COLORS.ink }}>
+                  LENGTH
+                </label>
+                <select
+                  value={duration}
+                  onChange={(e) => setDuration(Number(e.target.value))}
+                  className="mt-1 w-full rounded-xl border px-3 py-2 outline-none"
+                  style={{ borderColor: "#E4DEC9" }}
+                >
+                  {[30, 45, 60, 90, 120].map((m) => (
+                    <option key={m} value={m}>
+                      {m} min
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
+
           <div className="mt-4">
             <label className="text-xs font-bold" style={{ color: COLORS.ink }}>
               VIDEO / AUDIO CALL LINK (OPTIONAL — ZOOM, GOOGLE MEET, ETC.)
@@ -975,14 +1501,38 @@ function TeacherDashboard({ teacherName, teacherRole, staffId, onStart, onResume
             className="mt-6 w-full rounded-xl py-3 font-extrabold disabled:opacity-60"
             style={{ background: COLORS.ink, color: COLORS.gold }}
           >
-            {creating ? "Creating class…" : "Create class & go to board →"}
+            {creating ? (when === "later" ? "Scheduling…" : "Creating class…") : when === "later" ? "Schedule lesson 🗓" : "Create class & go to board →"}
           </button>
         </div>
 
         <div className="mt-10">
+          <h2 className="text-sm font-extrabold" style={{ color: COLORS.ink }}>
+            UPCOMING LESSONS
+          </h2>
+          <div className="mt-3 space-y-2">
+            {myClasses === null && <div className="text-xs" style={{ color: "#9A907A" }}>Loading…</div>}
+            {myClasses && upcoming.length === 0 && (
+              <div className="text-xs" style={{ color: "#9A907A" }}>
+                No lessons scheduled. Choose "Schedule for later" above to plan one.
+              </div>
+            )}
+            {upcoming.map((c) => renderRow(c, true))}
+          </div>
+        </div>
+
+        {active.length > 0 && (
+          <div className="mt-10">
+            <h2 className="text-sm font-extrabold" style={{ color: COLORS.ink }}>
+              ACTIVE CLASSES
+            </h2>
+            <div className="mt-3 space-y-2">{active.map((c) => renderRow(c, false))}</div>
+          </div>
+        )}
+
+        <div className="mt-10">
           <div className="flex items-center justify-between gap-3 flex-wrap">
             <h2 className="text-sm font-extrabold" style={{ color: COLORS.ink }}>
-              YOUR CLASSES
+              PAST CLASSES
             </h2>
             <button
               onClick={async () => {
@@ -996,51 +1546,22 @@ function TeacherDashboard({ teacherName, teacherRole, staffId, onStart, onResume
               {portalCopied ? "✓ Link copied" : "🔗 Copy pupil classwork link"}
             </button>
           </div>
+          <p className="text-xs mt-1" style={{ color: "#9A907A" }}>
+            Ended classes can't be joined any more. Pupils hand in classwork from "My Classwork".
+          </p>
           <div className="mt-3 space-y-2">
             {myClasses === null && <div className="text-xs" style={{ color: "#9A907A" }}>Loading…</div>}
-            {myClasses?.length === 0 && (
+            {myClasses && past.length === 0 && (
               <div className="text-xs" style={{ color: "#9A907A" }}>
-                Classes you create will appear here, so you can come back to them and grade classwork anytime.
+                When a class ends, its summary and classwork appear here.
               </div>
             )}
-            {myClasses?.map((c) => (
-              <div key={c.code} className="rounded-xl px-4 py-3" style={{ background: "#fff", boxShadow: "0 2px 8px rgba(18,34,79,0.06)" }}>
-                <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="font-semibold truncate" style={{ color: COLORS.ink }}>
-                      {c.title}
-                    </div>
-                    <div className="text-[11px] font-bold tracking-widest" style={{ color: "#9A907A" }}>
-                      CODE {c.code}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    {c.pending.length > 0 && (
-                      <span className="text-xs font-extrabold px-2.5 py-1 rounded-full" style={{ background: COLORS.gold, color: COLORS.ink }}>
-                        {c.pending.length} to grade
-                      </span>
-                    )}
-                    <button
-                      onClick={() => onResume(c.code)}
-                      className="text-xs font-bold px-3 py-1.5 rounded-full"
-                      style={{ background: COLORS.ink, color: COLORS.gold }}
-                    >
-                      Open
-                    </button>
-                  </div>
-                </div>
-                {c.pending.length > 0 && (
-                  <div className="mt-2 text-xs" style={{ color: "#6B6250" }}>
-                    {c.pending.slice(0, 4).map((p) => (
-                      <div key={p.assignmentId + p.pupilId}>
-                        {p.avatar} <span className="font-bold">{p.pupilName}</span> — {p.assignmentTitle}
-                      </div>
-                    ))}
-                    {c.pending.length > 4 && <div>+ {c.pending.length - 4} more</div>}
-                  </div>
-                )}
-              </div>
-            ))}
+            {visiblePast.map((c) => renderRow(c, false))}
+            {past.length > 6 && (
+              <button onClick={() => setShowAllPast((v) => !v)} className="text-xs font-bold" style={{ color: COLORS.sky }}>
+                {showAllPast ? "Show fewer" : `Show all ${past.length} past classes`}
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -1215,6 +1736,146 @@ function StaffManager({ currentStaffId }) {
   );
 }
 
+/* ================= CLASS SUMMARY ================= */
+
+function ClassSummary({ code, onClose, onExit }) {
+  const [data, setData] = useState(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const sraw = await safeGet(`class:${code}:summary`, true);
+      const mraw = await safeGet(`class:${code}:meta`, true);
+      const akeys = await safeList(`class:${code}:assignment:`, true);
+      const assignments = (await Promise.all(akeys.map((k) => safeGet(k, true))))
+        .filter(Boolean)
+        .map((v) => JSON.parse(v))
+        .sort((a, b) => a.createdAt - b.createdAt);
+      const work = await Promise.all(
+        assignments.map(async (a) => {
+          const skeys = await safeList(`class:${code}:submission:${a.id}:`, true);
+          const subs = (await Promise.all(skeys.map((k) => safeGet(k, true)))).filter(Boolean).map((v) => JSON.parse(v));
+          const graded = subs.filter((s) => s.grade !== null && s.grade !== undefined);
+          const avg = graded.length ? Math.round(graded.reduce((n, s) => n + s.grade, 0) / graded.length) : null;
+          return { title: a.title, submitted: subs.length, graded: graded.length, avg };
+        })
+      );
+      if (!cancelled) setData({ summary: sraw ? JSON.parse(sraw) : null, meta: mraw ? JSON.parse(mraw) : null, work });
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [code]);
+
+  const s = data?.summary;
+  const subj = s ? SUBJECTS.find((x) => x.id === s.subject) : null;
+
+  const Tile = ({ label, value }) => (
+    <div className="rounded-xl px-3 py-3" style={{ background: "#fff", boxShadow: "0 2px 8px rgba(15,31,74,0.06)" }}>
+      <div className="text-[10px] font-bold tracking-widest" style={{ color: "#9A907A" }}>
+        {label}
+      </div>
+      <div className="mt-0.5 text-lg font-extrabold" style={{ color: COLORS.ink, fontFamily: "Fraunces, serif" }}>
+        {value}
+      </div>
+    </div>
+  );
+
+  return (
+    <Panel title="📊 Class summary" onClose={onClose} accent={COLORS.ink}>
+      {!data && <div className="text-sm" style={{ color: "#9A907A" }}>Loading…</div>}
+      {data && !s && (
+        <div className="text-sm" style={{ color: "#6B6250" }}>
+          No summary was recorded for this class{data.meta ? ` ("${data.meta.title}")` : ""}. Summaries are created automatically for classes that end from now on.
+        </div>
+      )}
+      {s && (
+        <>
+          <div className="font-extrabold text-lg" style={{ color: COLORS.ink, fontFamily: "Fraunces, serif" }}>
+            {subj ? subj.emoji + " " : ""}
+            {s.title}
+          </div>
+          <div className="text-xs mt-0.5" style={{ color: "#6B6250" }}>
+            {s.held ? fmtAbsolute(s.startedAt) : s.scheduledFor ? `Scheduled for ${fmtAbsolute(s.scheduledFor)}` : ""}
+            {s.teacherName ? ` · ${s.teacherName}` : ""}
+          </div>
+          {!s.held && (
+            <div className="mt-3 text-sm font-semibold px-3 py-2 rounded-lg" style={{ background: "#FFF4D6", color: COLORS.ink }}>
+              This class was never taken live, so there was no teaching time to record.
+            </div>
+          )}
+
+          <div className="mt-4 grid grid-cols-2 gap-2">
+            <Tile label="LENGTH" value={s.held ? fmtDuration(s.durationMs) : "—"} />
+            <Tile label="PUPILS JOINED" value={s.pupils.length} />
+            <Tile label="SLIDES" value={s.slidesCount} />
+            <Tile label="HANDS RAISED" value={s.handsRaised} />
+            <Tile label="REACTIONS" value={s.reactions} />
+            <Tile label="CLASSWORK POSTED" value={data.work.length} />
+          </div>
+          {s.held && s.autoEnded && (
+            <div className="mt-2 text-xs" style={{ color: "#9A907A" }}>
+              This class wasn't ended manually, so the length is an estimate.
+            </div>
+          )}
+
+          <div className="mt-5 text-xs font-extrabold" style={{ color: COLORS.ink }}>
+            WHO JOINED
+          </div>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {s.pupils.length === 0 && <div className="text-xs" style={{ color: "#9A907A" }}>Nobody joined.</div>}
+            {s.pupils.map((p, i) => (
+              <span key={i} className="text-xs font-bold px-2.5 py-1 rounded-full" style={{ background: "#fff", color: COLORS.ink, boxShadow: "0 1px 4px rgba(15,31,74,0.08)" }}>
+                {p.avatar} {p.name} <span style={{ color: "#9A907A", fontWeight: 600 }}>· {fmtTime(new Date(p.joinedAt))}</span>
+              </span>
+            ))}
+          </div>
+
+          {data.work.length > 0 && (
+            <>
+              <div className="mt-5 text-xs font-extrabold" style={{ color: COLORS.ink }}>
+                CLASSWORK (updates as pupils hand in)
+              </div>
+              <div className="mt-2 space-y-2">
+                {data.work.map((w, i) => (
+                  <div key={i} className="rounded-xl px-3 py-2.5" style={{ background: "#fff", boxShadow: "0 2px 8px rgba(15,31,74,0.06)" }}>
+                    <div className="text-sm font-bold" style={{ color: COLORS.ink }}>
+                      {w.title}
+                    </div>
+                    <div className="text-xs" style={{ color: "#6B6250" }}>
+                      {w.submitted} of {s.pupils.length} submitted · {w.graded} graded{w.avg !== null ? ` · average ${w.avg}/100` : ""}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+
+          <div className="mt-6 flex items-center gap-2 flex-wrap">
+            <button
+              onClick={async () => {
+                const ok = await copyToClipboard(summaryText(s, data.work));
+                setCopied(ok);
+                setTimeout(() => setCopied(false), 2000);
+              }}
+              className="text-xs font-extrabold px-4 py-2 rounded-full"
+              style={{ background: COLORS.ink, color: COLORS.gold }}
+            >
+              {copied ? "✓ Copied" : "📋 Copy summary"}
+            </button>
+            {onExit && (
+              <button onClick={onExit} className="text-xs font-bold px-4 py-2 rounded-full" style={{ background: "#F1EEE3", color: COLORS.ink }}>
+                Back to dashboard
+              </button>
+            )}
+          </div>
+        </>
+      )}
+    </Panel>
+  );
+}
+
 /* ================= TEACHER LIVE ================= */
 
 function TeacherLive({ code, onExit }) {
@@ -1242,7 +1903,42 @@ function TeacherLive({ code, onExit }) {
   const [showVideo, setShowVideo] = useState(false);
   const [videoDraft, setVideoDraft] = useState("");
   const [videoErr, setVideoErr] = useState("");
+  const nowTs = useNow(15000);
+  const [summaryOpen, setSummaryOpen] = useState(false);
+  const statsRef = useRef({ reactions: 0, hands: 0 });
+  const statsLoaded = useRef(false);
+  const statsTimer = useRef(null);
+  const seenReactions = useRef(new Set());
+  const handPrev = useRef(new Map());
   const pptxInputRef = useRef(null);
+
+  const saveStatsNow = useCallback(async () => {
+    if (statsTimer.current) clearTimeout(statsTimer.current);
+    statsTimer.current = null;
+    await safeSetRetry(`class:${code}:stats`, JSON.stringify(statsRef.current), true);
+  }, [code]);
+  const scheduleStats = useCallback(() => {
+    if (statsTimer.current) clearTimeout(statsTimer.current);
+    statsTimer.current = setTimeout(saveStatsNow, 2500);
+  }, [saveStatsNow]);
+
+  useEffect(() => {
+    let cancelled = false;
+    safeGet(`class:${code}:stats`, true).then((v) => {
+      if (cancelled) return;
+      if (v) {
+        try {
+          statsRef.current = { reactions: 0, hands: 0, ...JSON.parse(v) };
+        } catch {
+          /* ignore */
+        }
+      }
+      statsLoaded.current = true;
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [code]);
   const slideImagesInputRef = useRef(null);
 
   const refresh = useCallback(async () => {
@@ -1260,6 +1956,19 @@ function TeacherLive({ code, onExit }) {
     );
     setPupils(pupilData.filter(Boolean).sort((a, b2) => a.joinedAt - b2.joinedAt));
 
+    if (statsLoaded.current) {
+      let dirty = false;
+      pupilData.filter(Boolean).forEach((p) => {
+        const prev = handPrev.current.get(p.id) || false;
+        if (p.handRaised && !prev) {
+          statsRef.current.hands += 1;
+          dirty = true;
+        }
+        handPrev.current.set(p.id, !!p.handRaised);
+      });
+      if (dirty) scheduleStats();
+    }
+
     const pendKeys = await safeList(`class:${code}:pending:`, true);
     setPendingCount(pendKeys.length);
 
@@ -1272,6 +1981,19 @@ function TeacherLive({ code, onExit }) {
         })
       );
       const fresh = reactData.filter(Boolean);
+      if (statsLoaded.current) {
+        let added = 0;
+        fresh.forEach((r) => {
+          if (!seenReactions.current.has(r.key)) {
+            seenReactions.current.add(r.key);
+            added += 1;
+          }
+        });
+        if (added) {
+          statsRef.current.reactions += added;
+          scheduleStats();
+        }
+      }
       setReactions((prev) => {
         const existingKeys = new Set(prev.map((r) => r.key));
         const toAdd = fresh.filter((r) => !existingKeys.has(r.key));
@@ -1283,7 +2005,7 @@ function TeacherLive({ code, onExit }) {
         if (now - r.ts > 4000) safeDelete(r.key, true);
       });
     }
-  }, [code]);
+  }, [code, scheduleStats]);
 
   useEffect(() => {
     refresh();
@@ -1327,14 +2049,16 @@ function TeacherLive({ code, onExit }) {
   };
 
   const goLive = async () => {
-    const next = { ...meta, status: "live" };
+    const next = { ...meta, status: "live", liveStartedAt: meta.liveStartedAt || Date.now() };
     setMeta(next);
     await safeSet(`class:${code}:meta`, JSON.stringify(next), true);
   };
   const endClass = async () => {
-    const next = { ...meta, status: "ended" };
-    setMeta(next);
-    await safeSet(`class:${code}:meta`, JSON.stringify(next), true);
+    if (!window.confirm("End this class for everyone? A summary of the class will be created.")) return;
+    await saveStatsNow();
+    const summary = await finalizeClass(code, meta, {});
+    setMeta({ ...meta, status: "ended", endedAt: summary.endedAt });
+    setSummaryOpen(true);
   };
 
   // ---- video call link (Zoom / Google Meet) ----
@@ -1642,7 +2366,11 @@ function TeacherLive({ code, onExit }) {
         <div className="flex items-center justify-between px-4 py-2.5 gap-2 flex-wrap">
           <Logo dark />
           <div className="flex items-center gap-2">
-            {meta.status !== "live" ? (
+            {meta.status === "ended" ? (
+              <button onClick={() => setSummaryOpen(true)} className="px-3.5 py-1.5 rounded-full text-xs sm:text-sm font-extrabold whitespace-nowrap" style={{ background: "#0000002a", color: COLORS.goldLight }}>
+                📊 Class ended · Summary
+              </button>
+            ) : meta.status !== "live" ? (
               <button onClick={goLive} className="px-3.5 py-1.5 rounded-full text-xs sm:text-sm font-extrabold whitespace-nowrap" style={{ background: COLORS.grass, color: "#fff" }}>
                 ● Go Live
               </button>
@@ -1662,6 +2390,12 @@ function TeacherLive({ code, onExit }) {
             <span className="font-bold" style={{ color: COLORS.cream }}>{meta.title}</span>
             {" · "}{subj.emoji} {subj.label}
           </div>
+
+          {meta.startsAt && meta.status === "waiting" && (
+            <div className="px-2.5 py-1 rounded-full text-xs font-bold whitespace-nowrap" style={{ background: "#0000002a", color: COLORS.goldLight }}>
+              🗓 {fmtWhen(meta.startsAt)} · {meta.startsAt - nowTs > 0 ? `in ${fmtCountdown(meta.startsAt - nowTs)}` : "time to start"}
+            </div>
+          )}
 
           <button
             onClick={async () => {
@@ -2044,6 +2778,8 @@ function TeacherLive({ code, onExit }) {
 
       {showClasswork && <TeacherClasswork code={code} onClose={() => setShowClasswork(false)} colors={COLORS} />}
 
+      {summaryOpen && <ClassSummary code={code} onClose={() => setSummaryOpen(false)} onExit={onExit} />}
+
       {showVideo && (
         <Panel title="🎥 Video call" onClose={() => setShowVideo(false)} accent={COLORS.ink}>
           <p className="text-sm" style={{ color: "#6B6250" }}>
@@ -2096,7 +2832,7 @@ function PupilLogin({ onBack, onJoin, initialCode = "", mode = "join" }) {
     if (pin.trim().length !== 4) return setErr("Your PIN is 4 digits.");
     setChecking(true);
     setErr("");
-    const res = await pupilEnter({ code: code.trim(), name, pin: pin.trim(), avatar });
+    const res = await pupilEnter({ code: code.trim(), name, pin: pin.trim(), avatar, mode: portal ? "portal" : "join" });
     setChecking(false);
     if (res.error) return setErr(res.error);
     onJoin(res.session);
@@ -2211,6 +2947,7 @@ function PupilPortal({ session, onLeave, onGoLive }) {
   const { code, pupilId, avatar, name } = session;
   const [meta, setMeta] = useState(null);
   const [open, setOpen] = useState(true);
+  const nowTs = useNow(15000);
 
   useEffect(() => {
     let cancelled = false;
@@ -2235,6 +2972,13 @@ function PupilPortal({ session, onLeave, onGoLive }) {
           Hi {avatar} {name}!
         </h2>
         <p className="mt-2 text-white/90">{meta ? meta.title : "Your class"} · Classwork &amp; homework</p>
+
+        {meta?.status === "waiting" && meta.startsAt && (
+          <p className="mt-3 text-sm text-white/90">
+            🗓 Next lesson: {fmtWhen(meta.startsAt)}
+            {meta.startsAt - nowTs > 0 ? ` · in ${fmtCountdown(meta.startsAt - nowTs)}` : ""}
+          </p>
+        )}
 
         {meta?.status === "live" && (
           <button onClick={onGoLive} className="mt-5 px-5 py-2.5 rounded-full font-extrabold text-sm" style={{ background: COLORS.grass, color: "#fff" }}>
@@ -2266,6 +3010,8 @@ function PupilLive({ session, onLeave }) {
   const [pop, setPop] = useState([]);
   const [currentSlideImg, setCurrentSlideImg] = useState(null);
   const [showClasswork, setShowClasswork] = useState(false);
+  const nowTs = useNow(15000);
+  const [classLength, setClassLength] = useState("");
   const slideImgCache = useRef(new Map());
 
   const refresh = useCallback(async () => {
@@ -2303,6 +3049,15 @@ function PupilLive({ session, onLeave }) {
     };
   }, [code, board?.slideIndex, board?.slides]);
 
+  useEffect(() => {
+    if (meta?.status !== "ended") return;
+    safeGet(`class:${code}:summary`, true).then((v) => {
+      if (!v) return;
+      const s = JSON.parse(v);
+      if (s.held) setClassLength(fmtDuration(s.durationMs));
+    });
+  }, [meta?.status, code]);
+
   const toggleHand = async () => {
     const next = !handRaised;
     setHandRaised(next);
@@ -2333,7 +3088,7 @@ function PupilLive({ session, onLeave }) {
           Great job today, {name}! 🎉
         </h2>
         <p className="mt-2" style={{ color: "#C9D2EE" }}>
-          Class has ended. See you next time!
+          Class has ended{classLength ? ` after ${classLength}` : ""}. See you next time!
         </p>
         <div className="mt-6 flex items-center gap-3">
           <button onClick={() => setShowClasswork(true)} className="px-5 py-2.5 rounded-full font-bold" style={{ background: "#0000002a", color: COLORS.cream }}>
@@ -2361,8 +3116,16 @@ function PupilLive({ session, onLeave }) {
             Hi {avatar} {name}!
           </h2>
           <p className="mt-2 text-white/90">
-            {meta.title} is about to start…
+            {meta.title} {meta.startsAt && meta.startsAt - nowTs > 5 * 60000 ? "is scheduled for later" : "is about to start…"}
           </p>
+          {meta.startsAt && (
+            <div className="mt-3 inline-block rounded-2xl px-4 py-2" style={{ background: "rgba(255,255,255,0.14)", color: "#fff" }}>
+              <div className="text-sm font-bold">🗓 {fmtWhen(meta.startsAt)}</div>
+              <div className="text-xs opacity-90">
+                {meta.startsAt - nowTs > 0 ? `Starts in ${fmtCountdown(meta.startsAt - nowTs)}` : "Starting any moment now"}
+              </div>
+            </div>
+          )}
           <div className="mt-6 inline-flex items-center gap-2 bg-white/15 rounded-full px-4 py-2 text-white text-sm font-semibold">
             <span className="jla-pulse-dot" style={{ width: 8, height: 8, borderRadius: 9999, background: "#fff", display: "inline-block" }} />
             Waiting for your teacher
